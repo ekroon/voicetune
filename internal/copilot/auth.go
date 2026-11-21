@@ -301,7 +301,16 @@ func (p *DefaultTokenProvider) readCopilotConfigOAuth() (string, string, error) 
 func readGHAuthToken(ctx context.Context) (string, error) {
 	ghPath, err := exec.LookPath("gh")
 	if err != nil {
-		return "", err
+		for _, candidate := range []string{"/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"} {
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				ghPath = candidate
+				err = nil
+				break
+			}
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

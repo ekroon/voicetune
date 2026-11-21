@@ -4,14 +4,16 @@ CLI + MCP server for drafting in your own writing voice, learning from your feed
 
 ## Install
 
-```bash
-go install github.com/ekroon/voicetune@latest
-```
-
-Or from a local clone:
+From the latest GitHub Release (downloads prebuilt binary + verifies SHA-256; works with `gh` auth on private repos):
 
 ```bash
 ./install.sh
+```
+
+Or build from source:
+
+```bash
+go install github.com/ekroon/voicetune@latest
 ```
 
 Verify auth and voice auto-detection:

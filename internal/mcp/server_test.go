@@ -253,3 +253,64 @@ func TestMCPFeedbackAcceptWithNoteBackAndStatus(t *testing.T) {
 		t.Fatalf("expected check_api=false to skip copilot_auth network probe, got: %s", lines[3])
 	}
 }
+
+func TestMCPInitializeInstructionsAndStandaloneChoiceFeedback(t *testing.T) {
+	srv := newTestMCPServer(t)
+
+	var in bytes.Buffer
+	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"action":"accept","proposed_text":"Flip the flag for five minutes.","rejected_texts":["We should leverage a phased feature flag rollout."],"doc_type":"slack"}}}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"action":"accept","proposed_text":"Ship it now.","doc_type":"slack"}}}` + "\n")
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], `"instructions"`) || !strings.Contains(lines[0], "voice_feedback") {
+		t.Fatalf("expected initialize instructions mentioning voice_feedback, got: %s", lines[0])
+	}
+	if strings.Contains(lines[1], `"isError":true`) {
+		t.Fatalf("expected standalone choice feedback to succeed, got: %s", lines[1])
+	}
+	if !strings.Contains(lines[1], "Learned:") {
+		t.Fatalf("expected text summary to report learned rules, got: %s", lines[1])
+	}
+	if strings.Contains(lines[2], `"isError":true`) {
+		t.Fatalf("expected standalone accept without rejected_texts to succeed, got: %s", lines[2])
+	}
+	if srv.Engine.Store.Stats().TotalUnits < 2 {
+		t.Fatalf("expected standalone accept events to be recorded in stats, got: %+v", srv.Engine.Store.Stats())
+	}
+
+	// Verify session action=custom with custom_text keeps user's own phrasing verbatim and learns from the diff.
+	var in3 bytes.Buffer
+	in3.WriteString(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"Test paragraph.","unit":"paragraph","options_count":2}}}` + "\n")
+	var out3 bytes.Buffer
+	if err := srv.Serve(context.Background(), &in3, &out3); err != nil {
+		t.Fatal(err)
+	}
+	var startResp struct {
+		Result struct {
+			StructuredContent struct {
+				SessionID string `json:"session_id"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(strings.TrimSpace(out3.String())), &startResp)
+
+	var in4 bytes.Buffer
+	fmt.Fprintf(&in4, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"custom","custom_text":"My own phrasing instead."}}}`+"\n", startResp.Result.StructuredContent.SessionID)
+	var out4 bytes.Buffer
+	if err := srv.Serve(context.Background(), &in4, &out4); err != nil {
+		t.Fatal(err)
+	}
+	got4 := out4.String()
+	if !strings.Contains(got4, "My own phrasing instead.") || !strings.Contains(got4, "Learned:") {
+		t.Fatalf("expected custom phrasing to be preserved and learned, got: %s", got4)
+	}
+}
+

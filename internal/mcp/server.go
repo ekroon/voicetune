@@ -17,7 +17,15 @@ import (
 	"github.com/ekroon/voicetune/internal/voice"
 )
 
-const protocolVersion = "2024-11-05"
+const (
+	protocolVersion   = "2024-11-05"
+	serverInstructions = "Use voicetune whenever the user asks to write, draft, or rewrite text in their personal voice or style. " +
+		"Start multi-paragraph or line-by-line drafts with voice_start_session; use voice_propose for a single passage or quick rewrite. " +
+		"Always give the user the option to pick a proposal, give feedback to revise, or supply their own phrasing if none of the options fit. " +
+		"Learn at the same time: whenever the user picks an option, critiques tone or wording, asks for a revision, or supplies their own phrasing/edit, " +
+		"call voice_feedback (with the active session_id, or standalone with proposed_text/edited_text/rejected_texts/feedback) so preferences persist across future sessions and show briefly what was learned. " +
+		"When the user wants to promote learned rules into their voice skill or agent files, preview with voice_sync_skill(apply=false) and apply using the returned plan_id after confirmation."
+)
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -155,6 +163,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) (rpcResponse
 				"name":    "voicetune",
 				"version": s.Version,
 			},
+			"instructions": serverInstructions,
 		}, nil)
 
 	case "notifications/initialized", "notifications/cancelled":
@@ -412,18 +421,23 @@ func (s *Server) toolPropose(ctx context.Context, rawArgs json.RawMessage) (any,
 
 func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
-		SessionID      string `json:"session_id"`
-		Action         string `json:"action"` // accept, edit, revise, more, keep, skip, back, status
-		SelectedOption int    `json:"selected_option"`
-		Feedback       string `json:"feedback"`
-		EditedText     string `json:"edited_text"`
-		ProposedText   string `json:"proposed_text"`
-		DocType        string `json:"doc_type"`
-		Unit           string `json:"unit"`
-		OptionsCount   int    `json:"options_count"`
+		SessionID      string   `json:"session_id"`
+		Action         string   `json:"action"` // accept, edit, custom, revise, more, keep, skip, back, status
+		SelectedOption int      `json:"selected_option"`
+		Feedback       string   `json:"feedback"`
+		EditedText     string   `json:"edited_text"`
+		CustomText     string   `json:"custom_text"`
+		ProposedText   string   `json:"proposed_text"`
+		RejectedTexts  []string `json:"rejected_texts"`
+		DocType        string   `json:"doc_type"`
+		Unit           string   `json:"unit"`
+		OptionsCount   int      `json:"options_count"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(args.EditedText) == "" && strings.TrimSpace(args.CustomText) != "" {
+		args.EditedText = args.CustomText
 	}
 
 	// Standalone feedback (outside a session).
@@ -433,10 +447,44 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 			if err != nil {
 				return nil, err
 			}
+			_ = s.Engine.Store.RecordEvent(voice.UnitEvent{
+				DocType:        args.DocType,
+				UnitMode:       args.Unit,
+				Rounds:         1,
+				FirstTryAccept: false,
+				EditRatio:      voice.WordEditRatio(args.ProposedText, args.EditedText),
+			})
+			return map[string]any{"learned": lr, "stats": s.Engine.Store.Stats()}, nil
+		}
+		if strings.TrimSpace(args.ProposedText) != "" && (len(args.RejectedTexts) > 0 || strings.EqualFold(strings.TrimSpace(args.Action), "accept")) {
+			var lr engine.LearnResult
+			if len(args.RejectedTexts) > 0 {
+				var err error
+				lr, err = s.Engine.LearnFromChoice(ctx, args.ProposedText, args.RejectedTexts, args.DocType)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if fb := strings.TrimSpace(args.Feedback); fb != "" {
+				if fbRes, err := s.Engine.LearnFromFeedback(ctx, fb, args.DocType, args.ProposedText); err == nil {
+					lr = mergeLearnResults(lr, fbRes)
+				}
+			}
+			rank := args.SelectedOption
+			if rank <= 0 {
+				rank = 1
+			}
+			_ = s.Engine.Store.RecordEvent(voice.UnitEvent{
+				DocType:        args.DocType,
+				UnitMode:       args.Unit,
+				Rounds:         1,
+				FirstTryAccept: rank == 1 && len(args.RejectedTexts) == 0,
+				PickedRank:     rank,
+			})
 			return map[string]any{"learned": lr, "stats": s.Engine.Store.Stats()}, nil
 		}
 		if strings.TrimSpace(args.Feedback) == "" {
-			return nil, errors.New("provide session_id, feedback, or proposed_text+edited_text")
+			return nil, errors.New("provide session_id, feedback, proposed_text+edited_text, or proposed_text+rejected_texts/action=accept")
 		}
 		lr, err := s.Engine.LearnFromFeedback(ctx, args.Feedback, args.DocType, args.ProposedText)
 		if err != nil {
@@ -543,10 +591,10 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 		})
 		sess.advance()
 
-	case "edit":
+	case "edit", "custom", "own":
 		edited := strings.TrimSpace(args.EditedText)
 		if edited == "" {
-			return nil, errors.New("edited_text is required for action=edit")
+			return nil, errors.New("edited_text (or custom_text) is required for action=edit/custom")
 		}
 		base := ""
 		baseScore := 0.0
@@ -1075,23 +1123,65 @@ func readMessage(r *bufio.Reader) ([]byte, bool, error) {
 	}
 }
 
+func formatLearnSummary(v any) string {
+	lr, ok := v.(engine.LearnResult)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	if len(lr.AddedRules) > 0 {
+		texts := make([]string, 0, len(lr.AddedRules))
+		for _, r := range lr.AddedRules {
+			texts = append(texts, fmt.Sprintf("%q", r.Text))
+		}
+		parts = append(parts, fmt.Sprintf("+%d rule(s): %s", len(lr.AddedRules), strings.Join(texts, "; ")))
+	}
+	if len(lr.ReinforcedRules) > 0 {
+		texts := make([]string, 0, len(lr.ReinforcedRules))
+		for _, r := range lr.ReinforcedRules {
+			texts = append(texts, fmt.Sprintf("%q", r.Text))
+		}
+		parts = append(parts, fmt.Sprintf("reinforced %d rule(s): %s", len(lr.ReinforcedRules), strings.Join(texts, "; ")))
+	}
+	if len(lr.AvoidedPhrases) > 0 {
+		parts = append(parts, fmt.Sprintf("avoid: %s", strings.Join(lr.AvoidedPhrases, ", ")))
+	}
+	if lr.SavedGoldenPair {
+		parts = append(parts, "saved golden edit pair")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Learned: " + strings.Join(parts, " · ")
+}
+
 func summarizeToolResult(name string, result any) string {
 	if m, ok := result.(map[string]any); ok {
 		switch name {
 		case "voice_start_session", "voice_feedback":
+			learnedLine := formatLearnSummary(m["learned"])
 			if done, _ := m["done"].(bool); done {
 				ft, _ := m["final_text"].(string)
 				sid, _ := m["session_id"].(string)
+				if learnedLine != "" {
+					return fmt.Sprintf("Session %s complete.\n%s\n\n%s", sid, learnedLine, ft)
+				}
 				return fmt.Sprintf("Session %s complete.\n\n%s", sid, ft)
 			}
 			if opts, ok := m["options"].([]engine.Candidate); ok && len(opts) > 0 {
 				var b strings.Builder
+				if learnedLine != "" {
+					fmt.Fprintf(&b, "%s\n", learnedLine)
+				}
 				fmt.Fprintf(&b, "Session %v · unit %v/%v (%v, %v)\n",
 					m["session_id"], m["unit_index"], m["total_units"], m["unit_mode"], m["doc_type"])
 				for i, o := range opts {
 					fmt.Fprintf(&b, "[%d] (%d%%) %s\n", i+1, o.Score, o.Text)
 				}
 				return strings.TrimSpace(b.String())
+			}
+			if learnedLine != "" {
+				return learnedLine
 			}
 		case "voice_sync_skill":
 			if applied, _ := m["applied"].(bool); applied {
@@ -1164,7 +1254,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "voice_start_session",
-			"description": "Start a stateful line-by-line or paragraph-by-paragraph drafting session from rough notes or an existing draft. Returns session_id and scored options for unit 1.",
+			"description": "Use when the user asks to write, draft, or rewrite multi-paragraph or line-by-line text in their personal voice. Starts a stateful session from rough notes or a draft and returns session_id + scored options for unit 1; follow up every user pick, critique, or edit with voice_feedback so learning persists automatically.",
 			"annotations": map[string]any{
 				"readOnlyHint":    false,
 				"destructiveHint": false,
@@ -1184,7 +1274,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "voice_propose",
-			"description": "Propose 1-5 scored writing-voice options for an idea/draft (standalone) or for the active unit in a session. Ranked via Copilot Decisions API + heuristics.",
+			"description": "Use when the user asks to write or rewrite a single passage in their personal voice (or regenerate the active unit in a session). Returns 1-5 scored options ranked via Copilot Decisions API + learned rules. Always follow up with voice_feedback when the user picks, critiques, or edits a proposal so voicetune learns at the same time.",
 			"annotations": map[string]any{
 				"readOnlyHint":    true,
 				"destructiveHint": false,
@@ -1206,7 +1296,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "voice_feedback",
-			"description": "Submit user choice, natural-language feedback, or an edited version, or inspect/navigate a session (back/status). Immediately extracts persistent style rules & golden pairs so subsequent units converge faster.",
+			"description": "ALWAYS call when the user picks an option, critiques tone/wording, asks for a revision, or supplies their own phrasing because none of the options fit (action=custom or edit with edited_text). Works in a session or standalone, immediately persists learned style rules, avoided phrases, and golden edit pairs so future drafts converge faster, and reports what was learned. Also supports session back/status.",
 			"annotations": map[string]any{
 				"readOnlyHint":    false,
 				"destructiveHint": false,
@@ -1216,12 +1306,14 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id":      map[string]any{"type": "string", "description": "Session ID from voice_start_session (omit for standalone feedback)"},
-					"action":          map[string]any{"type": "string", "enum": []string{"accept", "edit", "revise", "more", "keep", "skip", "back", "status"}},
+					"session_id":      map[string]any{"type": "string", "description": "Session ID from voice_start_session (omit for standalone feedback/edits/choices)"},
+					"action":          map[string]any{"type": "string", "enum": []string{"accept", "edit", "custom", "revise", "more", "keep", "skip", "back", "status"}},
 					"selected_option": map[string]any{"type": "integer", "minimum": 1, "description": "1-based option index when action=accept or edit"},
-					"feedback":        map[string]any{"type": "string", "description": "Natural-language critique or style preference (also honored alongside action=accept or edit)"},
-					"edited_text":     map[string]any{"type": "string", "description": "User's own edited wording when action=edit"},
-					"proposed_text":   map[string]any{"type": "string", "description": "Original AI proposal when sending standalone edit/feedback"},
+					"feedback":        map[string]any{"type": "string", "description": "Natural-language critique or style preference (also honored alongside action=accept, edit, or custom)"},
+					"edited_text":     map[string]any{"type": "string", "description": "User's edited version or own phrasing when action=edit or custom"},
+					"custom_text":     map[string]any{"type": "string", "description": "Alias for edited_text when the user supplies their own phrasing"},
+					"proposed_text":   map[string]any{"type": "string", "description": "Original or chosen AI proposal when sending standalone edit, custom phrasing, choice, or feedback"},
+					"rejected_texts":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Unchosen option texts when recording a standalone choice from voice_propose"},
 					"doc_type":        docTypeProp,
 					"unit":            map[string]any{"type": "string", "enum": []string{"paragraph", "line"}, "description": "Switch remaining session units to paragraph or line mode"},
 					"options_count":   map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "description": "Update options_count for subsequent proposals in this session"},

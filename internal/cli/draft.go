@@ -327,7 +327,7 @@ func runInteractiveDraft(
 				promptHint = fmt.Sprintf("[1-%d]", len(res.Options))
 			}
 			fmt.Fprintf(stderr, "\n%s ",
-				st.cyan(fmt.Sprintf("Pick %s, type feedback, or e=edit m=more k=keep s=skip ?=help [1]:", promptHint)),
+				st.cyan(fmt.Sprintf("Pick %s, type feedback, or e=edit w=own m=more k=keep ?=help [1]:", promptHint)),
 			)
 
 			line, readErr := reader.ReadString('\n')
@@ -380,7 +380,7 @@ func runInteractiveDraft(
 				break
 			}
 
-			// 2. Edit commands: e, e2, e 2, e <inline text>, ed, ed2, ed 2.
+			// 2. Edit/own-phrasing commands: e, e2, e <text>, ed, w, w <text>, own <text>.
 			if editMode, optIdx, inlineText, ok := parseEditCommand(input); ok {
 				if optIdx < 1 || optIdx > len(res.Options) {
 					fmt.Fprintf(stderr, st.red("  Invalid option %d for edit; pick %s.\n"), optIdx, promptHint)
@@ -392,6 +392,19 @@ func runInteractiveDraft(
 				switch {
 				case inlineText != "":
 					edited = inlineText
+				case editMode == "write":
+					if unitMode == voice.UnitParagraph && isTTYReader(stdin) {
+						edited, editErr = editInExternalEditor("")
+					} else {
+						_, _ = fmt.Fprintln(stderr, st.dim("  Write your own phrasing (blank line to cancel):"))
+						_, _ = fmt.Fprint(stderr, st.cyan("  > "))
+						rawEdit, rErr := reader.ReadString('\n')
+						if rErr != nil && len(rawEdit) == 0 {
+							editErr = rErr
+						} else {
+							edited = strings.TrimSpace(rawEdit)
+						}
+					}
 				case editMode == "editor" || (unitMode == voice.UnitParagraph && isTTYReader(stdin)):
 					edited, editErr = editInExternalEditor(base)
 				default:
@@ -570,6 +583,12 @@ func parseEditCommand(input string) (mode string, optIdx int, inlineText string,
 	head := strings.ToLower(fields[0])
 
 	switch head {
+	case "w", "own", "write":
+		if len(fields) == 1 {
+			return "write", 1, "", true
+		}
+		rest := strings.TrimSpace(trimmed[len(fields[0]):])
+		return "write", 1, rest, true
 	case "e", "edit":
 		if len(fields) == 1 {
 			return "edit", 1, "", true
@@ -645,6 +664,7 @@ func printInteractiveHelp(w io.Writer, st styler) {
     Enter / 1-5     Accept that option (picking 2+ also teaches your preference)
     <any text>      Give feedback directly (e.g. "shorter", "less formal", "drop 'however'")
     e / e2 / e ...  Edit option 1 (or 2) — inline in line mode, $EDITOR in paragraph mode, or `+"`e your text`"+`
+    w / w <text>    Write your own phrasing when none of the options fit (learns from the diff)
     ed / ed2        Open option 1 (or 2) in $EDITOR (learns from the diff)
     m               Generate fresh options avoiding previous ones
     k               Keep original source text as-is (learns from keeping it)
