@@ -1,0 +1,255 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ekroon/voicetune/internal/copilot"
+	"github.com/ekroon/voicetune/internal/engine"
+	"github.com/ekroon/voicetune/internal/voice"
+)
+
+type stubProvider struct{ url string }
+
+func (s stubProvider) Credentials(context.Context) (copilot.Credentials, error) {
+	return copilot.Credentials{Token: "tok", BaseURL: s.url}, nil
+}
+
+func newTestMCPServer(t *testing.T) *Server {
+	t.Helper()
+	prof, err := voice.InitVoiceDir(filepath.Join(t.TempDir(), "v"), "mcptest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := voice.OpenStoreAt(t.TempDir(), prof.ID, prof.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []copilot.ModelInfo{
+					{ID: "claude-sonnet-5.5", SupportedEndpoints: []string{"/chat/completions"}, ModelPickerEnabled: true},
+					{ID: "gpt-6-luna-decisions", SupportedEndpoints: []string{"/v1/decisions"}},
+				},
+			})
+		case "/chat/completions":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			raw, _ := json.Marshal(req)
+			if strings.Contains(string(raw), "reusable writing-style preferences") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": `{"rules":[{"rule":"Prefer short punchy openings","doc_type":"all"}],"avoid_phrases":[]}`}}},
+				})
+				return
+			}
+			if strings.Contains(string(raw), "Existing file content:") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": `{"changed":true,"reason":"Added learned rule","content":"# mcptest Voice Profile\n\n- Prefer short punchy openings.\n"}`}}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": `{"options":[{"angle":"direct","text":"Flip the flag for five minutes and watch what happens."},{"angle":"casual","text":"Maybe we just toggle the flag for 5 mins first."}]}`}}},
+			})
+		case "/v1/decisions":
+			_ = json.NewEncoder(w).Encode(copilot.DecisionResponse{
+				Model: "gpt-6-luna",
+				Answers: []copilot.DecisionAnswer{
+					{Type: "score", Name: "human_naturalness", Score: 0.9},
+					{Type: "score", Name: "voice_match", Score: 0.88},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &copilot.Client{Provider: stubProvider{url: srv.URL}, HTTPClient: srv.Client()}
+	return NewServer(engine.New(client, prof, store, ""), "test")
+}
+
+func TestMCPNewlineSessionWorkflow(t *testing.T) {
+	srv := newTestMCPServer(t)
+
+	// 1. Initialize + tools/list + start session.
+	var in bytes.Buffer
+	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"First paragraph idea.\n\nSecond paragraph idea.","unit":"paragraph","options_count":2}}}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"voicetune://profile"}}` + "\n")
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	var startResp struct {
+		Result struct {
+			StructuredContent struct {
+				SessionID  string `json:"session_id"`
+				TotalUnits int    `json:"total_units"`
+				Options    []any  `json:"options"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &startResp); err != nil {
+		t.Fatalf("decode startResp: %v", err)
+	}
+	sid := startResp.Result.StructuredContent.SessionID
+	if sid == "" || startResp.Result.StructuredContent.TotalUnits != 2 || len(startResp.Result.StructuredContent.Options) != 2 {
+		t.Fatalf("unexpected start session result: %s", lines[2])
+	}
+
+	// 2. Drive feedback: revise unit 1 -> accept unit 1 -> accept unit 2 -> done.
+	var in2 bytes.Buffer
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"revise","feedback":"make it punchier"}}}`+"\n", sid)
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"accept","selected_option":1}}}`+"\n", sid)
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"accept","selected_option":1}}}`+"\n", sid)
+
+	var out2 bytes.Buffer
+	if err := srv.Serve(context.Background(), &in2, &out2); err != nil {
+		t.Fatalf("Serve round 2 error: %v", err)
+	}
+	lines2 := strings.Split(strings.TrimSpace(out2.String()), "\n")
+	if len(lines2) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(lines2))
+	}
+	if !strings.Contains(lines2[2], `"done":true`) {
+		t.Fatalf("expected session completion on unit 2 accept, got: %s", lines2[2])
+	}
+	if len(srv.Engine.Store.Snapshot().Rules) == 0 {
+		t.Fatalf("expected learned rule persisted from revise feedback")
+	}
+}
+
+func TestMCPContentLengthFraming(t *testing.T) {
+	srv := newTestMCPServer(t)
+	reqBody := `{"jsonrpc":"2.0","id":9,"method":"ping"}`
+	// Put Content-Type BEFORE Content-Length to verify header-order independence.
+	framed := fmt.Sprintf("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(reqBody), reqBody)
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(framed), &out); err != nil {
+		t.Fatalf("Serve framed error: %v", err)
+	}
+	if !strings.HasPrefix(out.String(), "Content-Length:") || !strings.Contains(out.String(), `"id":9`) {
+		t.Fatalf("unexpected framed response: %q", out.String())
+	}
+}
+
+func TestMCPSyncPlanCacheAndProfileReload(t *testing.T) {
+	srv := newTestMCPServer(t)
+
+	// Add a raw rule and phrase, remove phrase, then preview and apply sync via plan_id.
+	var in bytes.Buffer
+	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_rules","arguments":{"action":"add","raw":true,"text":"Prefer short punchy openings","doc_type":"all"}}}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_sync_skill","arguments":{"apply":false}}}` + "\n")
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatalf("Serve preview error: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(lines))
+	}
+	if strings.Contains(lines[1], `"new_content"`) {
+		t.Fatalf("expected lean sync preview without new_content bloat: %s", lines[1])
+	}
+
+	var previewResp struct {
+		Result struct {
+			StructuredContent struct {
+				PlanID string `json:"plan_id"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &previewResp); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	pid := previewResp.Result.StructuredContent.PlanID
+	if pid == "" {
+		t.Fatalf("expected non-empty plan_id: %s", lines[1])
+	}
+
+	// Apply cached plan_id and verify voicetune://profile reflects the updated content immediately.
+	var in2 bytes.Buffer
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_sync_skill","arguments":{"apply":true,"plan_id":%q}}}`+"\n", pid)
+	in2.WriteString(`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"voicetune://profile"}}` + "\n")
+
+	var out2 bytes.Buffer
+	if err := srv.Serve(context.Background(), &in2, &out2); err != nil {
+		t.Fatalf("Serve apply error: %v", err)
+	}
+	lines2 := strings.Split(strings.TrimSpace(out2.String()), "\n")
+	if !strings.Contains(lines2[0], `"applied":true`) {
+		t.Fatalf("expected applied=true, got: %s", lines2[0])
+	}
+	if !strings.Contains(lines2[1], "Prefer short punchy openings") {
+		t.Fatalf("expected voicetune://profile to be reloaded after sync apply, got: %s", lines2[1])
+	}
+}
+
+func TestMCPFeedbackAcceptWithNoteBackAndStatus(t *testing.T) {
+	srv := newTestMCPServer(t)
+
+	var in bytes.Buffer
+	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"One. Two.\n\nThree.","unit":"paragraph","options_count":2}}}` + "\n")
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatal(err)
+	}
+	var startResp struct {
+		Result struct {
+			StructuredContent struct {
+				SessionID string `json:"session_id"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(strings.TrimSpace(out.String())), &startResp)
+	sid := startResp.Result.StructuredContent.SessionID
+
+	// Accept unit 1 WITH feedback, check status, then go back to unit 1, then switch unit mode to line.
+	var in2 bytes.Buffer
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"accept","selected_option":1,"feedback":"keep openings punchy"}}}`+"\n", sid)
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"status"}}}`+"\n", sid)
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"back","unit":"line"}}}`+"\n", sid)
+	in2.WriteString(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"voice_status","arguments":{"check_api":false}}}` + "\n")
+
+	var out2 bytes.Buffer
+	if err := srv.Serve(context.Background(), &in2, &out2); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out2.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 responses, got %d", len(lines))
+	}
+	if len(srv.Engine.Store.Snapshot().Rules) == 0 {
+		t.Fatalf("expected feedback accompanying action=accept to persist a learned rule")
+	}
+	if !strings.Contains(lines[1], `"unit_index":2`) {
+		t.Fatalf("expected status to report unit_index 2, got: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `"unit_index":1`) || !strings.Contains(lines[2], `"unit_mode":"line"`) {
+		t.Fatalf("expected back+unit=line to revisit unit 1 in line mode, got: %s", lines[2])
+	}
+	if strings.Contains(lines[3], `"copilot_auth"`) {
+		t.Fatalf("expected check_api=false to skip copilot_auth network probe, got: %s", lines[3])
+	}
+}

@@ -1,0 +1,176 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ekroon/voicetune/internal/copilot"
+	"github.com/ekroon/voicetune/internal/voice"
+)
+
+type stubCreds struct{ url string }
+
+func (s stubCreds) Credentials(context.Context) (copilot.Credentials, error) {
+	return copilot.Credentials{Token: "tok", BaseURL: s.url}, nil
+}
+
+func newTestEngine(t *testing.T) (*Engine, string) {
+	t.Helper()
+	voiceDir := filepath.Join(t.TempDir(), "voice")
+	prof, err := voice.InitVoiceDir(voiceDir, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := voice.OpenStoreAt(t.TempDir(), prof.ID, prof.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []copilot.ModelInfo{
+					{ID: "claude-sonnet-5.5", SupportedEndpoints: []string{"/chat/completions"}, ModelPickerEnabled: true},
+					{ID: "gpt-5.6-luna", SupportedEndpoints: []string{"/responses"}, ModelPickerEnabled: true},
+					{ID: "gpt-6-luna-decisions", SupportedEndpoints: []string{"/v1/decisions"}},
+					{ID: "text-embedding-3-small"},
+				},
+			})
+		case "/chat/completions":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			msgs, _ := json.Marshal(req["messages"])
+			if strings.Contains(string(msgs), "New learnings to integrate") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{
+						"message": map[string]any{
+							"content": `{"changed": true, "reason": "Add learned rule on short Slack messages", "content": "# Voice Profile (demo)\n\n## Learned Tweaks\n- Keep Slack messages short and direct.\n"}`,
+						},
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": `{"options":[
+							{"angle":"corporate","text":"We should leverage a robust feature flag — to streamline rollout."},
+							{"angle":"direct","text":"Flip the feature flag we already have for 5 minutes and see what breaks in production."},
+							{"angle":"conversational","text":"Maybe we can just switch the existing feature flag on for 5 minutes to get real data."}
+						]}`,
+					},
+				}},
+			})
+		case "/responses":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"output_text": `{"rules":[{"rule":"Keep Slack messages under 3 sentences","doc_type":"slack"}],"avoid_phrases":["synergy"]}`,
+			})
+		case "/v1/decisions":
+			var req struct {
+				Input string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			score := 0.92
+			if strings.Contains(req.Input, "leverage") {
+				score = 0.25
+			} else if strings.Contains(req.Input, "Maybe") {
+				score = 0.85
+			}
+			_ = json.NewEncoder(w).Encode(copilot.DecisionResponse{
+				Model: "gpt-6-luna",
+				Answers: []copilot.DecisionAnswer{
+					{Type: "score", Name: "human_naturalness", Score: score},
+					{Type: "score", Name: "voice_match", Score: score},
+					{Type: "predicate", Name: "no_ai_cliches", Probability: score},
+					{Type: "predicate", Name: "doc_type_fit", Probability: score},
+				},
+			})
+		case "/embeddings":
+			var req struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			data := make([]map[string]any, len(req.Input))
+			for i := range req.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float64{1, 0, 0}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &copilot.Client{Provider: stubCreds{url: srv.URL}, HTTPClient: srv.Client()}
+	return New(client, prof, store, ""), voiceDir
+}
+
+func TestProposeRanksCleanOptionFirstViaDecisionsAPI(t *testing.T) {
+	eng, _ := newTestEngine(t)
+	res, err := eng.Propose(context.Background(), ProposeRequest{
+		Idea:         "flip feature flag for 5 mins instead of big deploy",
+		DocType:      "proposal",
+		UnitMode:     voice.UnitParagraph,
+		OptionsCount: 3,
+	})
+	if err != nil {
+		t.Fatalf("Propose error: %v", err)
+	}
+	if len(res.Options) != 3 {
+		t.Fatalf("expected 3 options, got %d", len(res.Options))
+	}
+	if res.ScorerModel != "gpt-6-luna-decisions" {
+		t.Fatalf("expected scorer gpt-6-luna-decisions, got %q", res.ScorerModel)
+	}
+	if strings.Contains(res.Options[0].Text, "leverage") {
+		t.Fatalf("expected corporate option ranked last, not first: %+v", res.Options[0])
+	}
+	if res.Options[0].Score <= res.Options[2].Score {
+		t.Fatalf("expected descending scores, got %d vs %d", res.Options[0].Score, res.Options[2].Score)
+	}
+}
+
+func TestLearnAndSyncPipeline(t *testing.T) {
+	eng, _ := newTestEngine(t)
+	ctx := context.Background()
+
+	lr, err := eng.LearnFromFeedback(ctx, "too long for slack, keep it short", "slack", "Some long proposal")
+	if err != nil {
+		t.Fatalf("LearnFromFeedback error: %v", err)
+	}
+	if len(lr.AddedRules) != 1 || len(lr.AvoidedPhrases) != 1 {
+		t.Fatalf("unexpected learn result: %+v", lr)
+	}
+
+	editRes, err := eng.LearnFromEdit(ctx, "We should utilize this feature.", "Just flip the flag for 5 minutes.", "slack", "")
+	if err != nil {
+		t.Fatalf("LearnFromEdit error: %v", err)
+	}
+	if !editRes.SavedGoldenPair {
+		t.Fatalf("expected golden pair saved")
+	}
+
+	plan, err := eng.PlanSync(ctx, SyncOptions{})
+	if err != nil {
+		t.Fatalf("PlanSync error: %v", err)
+	}
+	if len(plan.Changes) != 1 || !strings.Contains(plan.Changes[0].Diff, "+- Keep Slack messages short") {
+		t.Fatalf("unexpected sync plan: %+v", plan)
+	}
+
+	written, err := ApplySync(plan)
+	if err != nil || len(written) != 1 {
+		t.Fatalf("ApplySync = (%v, %v)", written, err)
+	}
+	raw, err := os.ReadFile(eng.Profile.ProfilePath)
+	if err != nil || !strings.Contains(string(raw), "Keep Slack messages short") {
+		t.Fatalf("updated profile missing expected rule: %q (err=%v)", string(raw), err)
+	}
+}
