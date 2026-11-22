@@ -39,7 +39,8 @@ voicetune draft -u line -n 1 "Tell the team we flipped the feature flag for 5 mi
 During interactive drafting, type:
 - `1`-`5` (or `Enter`) — pick an option
 - any text — give feedback; `voicetune` learns the preference and regenerates immediately
-- `e` / `e2` / `e <text>` / `ed` — edit option 1 (or 2) inline or in `$EDITOR`; `voicetune` learns from the before/after diff
+- `e` / `e2` / `e <text>` / `ed` — edit option 1 (or 2) inline or in `$EDITOR` (append `| <reason>` to explain why or `| content` to skip learning)
+- `w` / `w <text> [| reason]` — write your own phrasing when none of the options fit (`| content` marks a content-only change)
 - `m` — more options, `k` — keep original, `u` — switch paragraph/line mode, `b` — back, `s` — skip, `q` — finish
 
 ## Other commands

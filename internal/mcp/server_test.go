@@ -286,9 +286,9 @@ func TestMCPInitializeInstructionsAndStandaloneChoiceFeedback(t *testing.T) {
 		t.Fatalf("expected standalone accept events to be recorded in stats, got: %+v", srv.Engine.Store.Stats())
 	}
 
-	// Verify session action=custom with custom_text keeps user's own phrasing verbatim and learns from the diff.
+	// Verify session skips Markdown headings verbatim and pauses learning on high-divergence custom phrasing without a reason.
 	var in3 bytes.Buffer
-	in3.WriteString(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"Test paragraph.","unit":"paragraph","options_count":2}}}` + "\n")
+	in3.WriteString(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"# My Title\n\nTest paragraph.\n\nSecond paragraph.","unit":"paragraph","options_count":2}}}` + "\n")
 	var out3 bytes.Buffer
 	if err := srv.Serve(context.Background(), &in3, &out3); err != nil {
 		t.Fatal(err)
@@ -296,12 +296,21 @@ func TestMCPInitializeInstructionsAndStandaloneChoiceFeedback(t *testing.T) {
 	var startResp struct {
 		Result struct {
 			StructuredContent struct {
-				SessionID string `json:"session_id"`
+				SessionID  string `json:"session_id"`
+				UnitIndex  int    `json:"unit_index"`
+				SourceIdea string `json:"source_idea"`
 			} `json:"structuredContent"`
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(strings.TrimSpace(out3.String())), &startResp)
+	if startResp.Result.StructuredContent.UnitIndex != 2 || startResp.Result.StructuredContent.SourceIdea != "Test paragraph." {
+		t.Fatalf("expected heading unit 1 to be skipped verbatim, got: %s", out3.String())
+	}
 
+	rulesBefore := len(srv.Engine.Store.Snapshot().Rules)
+	pairsBefore := len(srv.Engine.Store.Snapshot().GoldenPairs)
+
+	// 1) High-divergence custom phrasing WITHOUT feedback -> accepted, asks clarification, writes nothing yet.
 	var in4 bytes.Buffer
 	fmt.Fprintf(&in4, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"custom","custom_text":"My own phrasing instead."}}}`+"\n", startResp.Result.StructuredContent.SessionID)
 	var out4 bytes.Buffer
@@ -309,8 +318,44 @@ func TestMCPInitializeInstructionsAndStandaloneChoiceFeedback(t *testing.T) {
 		t.Fatal(err)
 	}
 	got4 := out4.String()
-	if !strings.Contains(got4, "My own phrasing instead.") || !strings.Contains(got4, "Learned:") {
-		t.Fatalf("expected custom phrasing to be preserved and learned, got: %s", got4)
+	if !strings.Contains(got4, "Clarification needed") || !strings.Contains(got4, `"pending_edit_id"`) {
+		t.Fatalf("expected high-divergence custom phrasing without reason to request clarification, got: %s", got4)
+	}
+	if len(srv.Engine.Store.Snapshot().Rules) != rulesBefore || len(srv.Engine.Store.Snapshot().GoldenPairs) != pairsBefore {
+		t.Fatalf("expected no rules/pairs saved before clarification")
+	}
+
+	var clarifyPromptResp struct {
+		Result struct {
+			StructuredContent struct {
+				PendingEditID string `json:"pending_edit_id"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(strings.TrimSpace(got4)), &clarifyPromptResp)
+	peID := clarifyPromptResp.Result.StructuredContent.PendingEditID
+
+	// 2) Resolve pending clarification as content-only (learn_mode=skip) -> still nothing saved.
+	var in5 bytes.Buffer
+	fmt.Fprintf(&in5, `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"action":"clarify","pending_edit_id":%q,"learn_mode":"skip"}}}`+"\n", peID)
+	// 3) Unit 3: 1-step custom phrasing WITH feedback -> learns immediately and preserves heading in final_text.
+	fmt.Fprintf(&in5, `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"custom","custom_text":"Short closing line.","feedback":"keep endings concise"}}}`+"\n", startResp.Result.StructuredContent.SessionID)
+	var out5 bytes.Buffer
+	if err := srv.Serve(context.Background(), &in5, &out5); err != nil {
+		t.Fatal(err)
+	}
+	lines5 := strings.Split(strings.TrimSpace(out5.String()), "\n")
+	if len(lines5) != 2 {
+		t.Fatalf("expected 2 responses, got %d:\n%s", len(lines5), out5.String())
+	}
+	if !strings.Contains(lines5[0], "Learning skipped") {
+		t.Fatalf("expected clarify learn_mode=skip confirmation, got: %s", lines5[0])
+	}
+	if !strings.Contains(lines5[1], "# My Title") || !strings.Contains(lines5[1], "My own phrasing instead.") || !strings.Contains(lines5[1], "Short closing line.") || !strings.Contains(lines5[1], "Learned:") {
+		t.Fatalf("expected 1-step custom+feedback to learn and keep heading in final_text, got: %s", lines5[1])
+	}
+	if len(srv.Engine.Store.Snapshot().GoldenPairs) != pairsBefore+1 {
+		t.Fatalf("expected exactly 1 golden pair from 1-step explained custom phrasing, got %d (before=%d)", len(srv.Engine.Store.Snapshot().GoldenPairs), pairsBefore)
 	}
 }
 

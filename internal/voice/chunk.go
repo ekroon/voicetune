@@ -18,11 +18,12 @@ type Unit struct {
 	Index          int    `json:"index"`
 	ParagraphIndex int    `json:"paragraph_index"`
 	Original       string `json:"original"`
-	IsFixed        bool   `json:"is_fixed,omitempty"` // true for fenced code blocks kept verbatim
+	IsFixed        bool   `json:"is_fixed,omitempty"`   // true for fenced code blocks and headings kept verbatim
+	FixedKind      string `json:"fixed_kind,omitempty"` // "code" or "heading"
 }
 
 // SplitUnits breaks raw input text into paragraphs or lines/sentences while keeping
-// fenced code blocks intact and tracking original paragraph boundaries.
+// fenced code blocks and standalone Markdown headings intact and tracking original paragraph boundaries.
 func SplitUnits(text string, mode UnitMode) []Unit {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.TrimSpace(text)
@@ -30,14 +31,20 @@ func SplitUnits(text string, mode UnitMode) []Unit {
 		return nil
 	}
 
-	blocks := splitPreservingCodeBlocks(text)
+	blocks := splitPreservingFixedBlocks(text)
 	var units []Unit
 	idx := 0
 	paraIdx := 0
 
 	for _, b := range blocks {
-		if b.isCode {
-			units = append(units, Unit{Index: idx, ParagraphIndex: paraIdx, Original: b.text, IsFixed: true})
+		if b.fixedKind != "" {
+			units = append(units, Unit{
+				Index:          idx,
+				ParagraphIndex: paraIdx,
+				Original:       b.text,
+				IsFixed:        true,
+				FixedKind:      b.fixedKind,
+			})
 			idx++
 			paraIdx++
 			continue
@@ -196,20 +203,26 @@ func DetectDocType(text string) string {
 }
 
 type rawBlock struct {
-	text   string
-	isCode bool
+	text      string
+	fixedKind string // "", "code", or "heading"
 }
 
-func splitPreservingCodeBlocks(text string) []rawBlock {
+var markdownHeadingRe = regexp.MustCompile(`^#{1,6}\s+\S`)
+
+func isMarkdownHeadingLine(trimmed string) bool {
+	return markdownHeadingRe.MatchString(trimmed)
+}
+
+func splitPreservingFixedBlocks(text string) []rawBlock {
 	lines := strings.Split(text, "\n")
 	var blocks []rawBlock
 	var cur []string
 	inCode := false
 
-	flush := func(code bool) {
+	flush := func(kind string) {
 		joined := strings.TrimSpace(strings.Join(cur, "\n"))
 		if joined != "" {
-			blocks = append(blocks, rawBlock{text: joined, isCode: code})
+			blocks = append(blocks, rawBlock{text: joined, fixedKind: kind})
 		}
 		cur = nil
 	}
@@ -218,19 +231,28 @@ func splitPreservingCodeBlocks(text string) []rawBlock {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
 			if !inCode {
-				flush(false)
+				flush("")
 				inCode = true
 				cur = append(cur, line)
 			} else {
 				cur = append(cur, line)
-				flush(true)
+				flush("code")
 				inCode = false
 			}
 			continue
 		}
+		if !inCode && isMarkdownHeadingLine(trimmed) {
+			flush("")
+			blocks = append(blocks, rawBlock{text: trimmed, fixedKind: "heading"})
+			continue
+		}
 		cur = append(cur, line)
 	}
-	flush(inCode)
+	if inCode {
+		flush("code")
+	} else {
+		flush("")
+	}
 	return blocks
 }
 

@@ -261,7 +261,11 @@ func runInteractiveDraft(
 		if u.IsFixed {
 			accepted[i] = u.Original
 			hasAccepted[i] = true
-			fmt.Fprintf(stderr, "\n%s\n%s\n", st.dim(fmt.Sprintf("Unit %d/%d — code block kept verbatim", i+1, len(units))), u.Original)
+			label := "code block"
+			if u.FixedKind == "heading" {
+				label = "heading"
+			}
+			fmt.Fprintf(stderr, "\n%s\n%s\n", st.dim(fmt.Sprintf("Unit %d/%d — %s kept verbatim", i+1, len(units), label)), u.Original)
 			i++
 			continue
 		}
@@ -380,8 +384,8 @@ func runInteractiveDraft(
 				break
 			}
 
-			// 2. Edit/own-phrasing commands: e, e2, e <text>, ed, w, w <text>, own <text>.
-			if editMode, optIdx, inlineText, ok := parseEditCommand(input); ok {
+			// 2. Edit/own-phrasing commands: e, e2, e <text> [| <reason>], ed, w, w <text> [| <reason>].
+			if editMode, optIdx, inlineText, inlineReason, learnMode, ok := parseEditCommand(input); ok {
 				if optIdx < 1 || optIdx > len(res.Options) {
 					fmt.Fprintf(stderr, st.red("  Invalid option %d for edit; pick %s.\n"), optIdx, promptHint)
 					continue
@@ -396,25 +400,25 @@ func runInteractiveDraft(
 					if unitMode == voice.UnitParagraph && isTTYReader(stdin) {
 						edited, editErr = editInExternalEditor("")
 					} else {
-						_, _ = fmt.Fprintln(stderr, st.dim("  Write your own phrasing (blank line to cancel):"))
+						_, _ = fmt.Fprintln(stderr, st.dim("  Write your own phrasing (optional `| reason` or `| content`, blank to cancel):"))
 						_, _ = fmt.Fprint(stderr, st.cyan("  > "))
 						rawEdit, rErr := reader.ReadString('\n')
 						if rErr != nil && len(rawEdit) == 0 {
 							editErr = rErr
 						} else {
-							edited = strings.TrimSpace(rawEdit)
+							edited, inlineReason, learnMode = splitInlineReason(strings.TrimSpace(rawEdit))
 						}
 					}
 				case editMode == "editor" || (unitMode == voice.UnitParagraph && isTTYReader(stdin)):
 					edited, editErr = editInExternalEditor(base)
 				default:
-					_, _ = fmt.Fprintf(stderr, st.dim("  Editing [%d] (blank line to cancel):\n"), optIdx)
+					_, _ = fmt.Fprintf(stderr, st.dim("  Editing [%d] (optional `| reason` or `| content`, blank to cancel):\n"), optIdx)
 					_, _ = fmt.Fprint(stderr, st.cyan("  > "))
 					rawEdit, rErr := reader.ReadString('\n')
 					if rErr != nil && len(rawEdit) == 0 {
 						editErr = rErr
 					} else {
-						edited = strings.TrimSpace(rawEdit)
+						edited, inlineReason, learnMode = splitInlineReason(strings.TrimSpace(rawEdit))
 					}
 				}
 				if editErr != nil {
@@ -427,12 +431,10 @@ func runInteractiveDraft(
 				}
 				accepted[i] = edited
 				hasAccepted[i] = true
-				if lr, err := eng.LearnFromEdit(ctx, base, edited, docType, ""); err == nil {
-					learnedRulesSession += len(lr.AddedRules)
-					if lr.SavedGoldenPair {
-						goldenEditsSession++
-					}
-					printLearnNote(stderr, st, lr)
+				lr := learnEditInteractive(ctx, eng, reader, stderr, st, base, edited, docType, inlineReason, learnMode)
+				learnedRulesSession += len(lr.AddedRules)
+				if lr.SavedGoldenPair {
+					goldenEditsSession++
 				}
 				_ = eng.Store.RecordEvent(voice.UnitEvent{
 					DocType:        docType,
@@ -465,12 +467,10 @@ func runInteractiveDraft(
 			case "k", "keep":
 				accepted[i] = u.Original
 				hasAccepted[i] = true
-				if lr, err := eng.LearnFromEdit(ctx, res.Options[0].Text, u.Original, docType, "user kept original phrasing"); err == nil {
-					learnedRulesSession += len(lr.AddedRules)
-					if lr.SavedGoldenPair {
-						goldenEditsSession++
-					}
-					printLearnNote(stderr, st, lr)
+				lr := learnEditInteractive(ctx, eng, reader, stderr, st, res.Options[0].Text, u.Original, docType, "", engine.LearnModeAuto)
+				learnedRulesSession += len(lr.AddedRules)
+				if lr.SavedGoldenPair {
+					goldenEditsSession++
 				}
 				_ = eng.Store.RecordEvent(voice.UnitEvent{
 					DocType:        docType,
@@ -573,11 +573,86 @@ done:
 	return nil
 }
 
-// parseEditCommand parses e, e2, e 2, e <inline text>, edit, edit 2, ed, ed2, ed 2, editor.
-func parseEditCommand(input string) (mode string, optIdx int, inlineText string, ok bool) {
+// splitInlineReason splits an optional trailing `| <reason>` or `| content` annotation from inline edit text.
+func splitInlineReason(raw string) (text, reason string, mode engine.LearnMode) {
+	trimmed := strings.TrimSpace(raw)
+	idx := strings.LastIndex(trimmed, " | ")
+	if idx <= 0 {
+		return trimmed, "", engine.LearnModeAuto
+	}
+	left := strings.TrimSpace(trimmed[:idx])
+	right := strings.TrimSpace(trimmed[idx+3:])
+	if left == "" || right == "" {
+		return trimmed, "", engine.LearnModeAuto
+	}
+	switch strings.ToLower(right) {
+	case "content", "skip", "nolearn", "none":
+		return left, "", engine.LearnModeSkip
+	case "learn", "force":
+		return left, "", engine.LearnModeForce
+	default:
+		return left, right, engine.LearnModeForce
+	}
+}
+
+// learnEditInteractive runs LearnFromEditWithMode and asks a quick clarifying question when an edit
+// diverges heavily without a reason so one-off content rewrites do not turn into permanent style rules.
+func learnEditInteractive(
+	ctx context.Context,
+	eng *engine.Engine,
+	reader *bufio.Reader,
+	stderr io.Writer,
+	st styler,
+	base, edited, docType, reason string,
+	mode engine.LearnMode,
+) engine.LearnResult {
+	lr, err := eng.LearnFromEditWithMode(ctx, base, edited, docType, reason, mode)
+	if err != nil {
+		return engine.LearnResult{}
+	}
+	if lr.SkippedLearning {
+		fmt.Fprintf(stderr, "  %s\n", st.dim("Learning skipped (content-only change)."))
+		return lr
+	}
+	if lr.NeedsClarification {
+		fmt.Fprintf(stderr, "  %s ",
+			st.cyan(fmt.Sprintf("Changed a lot (%.0f%% diff) — why? [Enter=content only, type reason to learn, l=learn from diff]:", lr.EditRatio*100)),
+		)
+		ansLine, readErr := reader.ReadString('\n')
+		if readErr != nil && len(ansLine) == 0 {
+			fmt.Fprintf(stderr, "  %s\n", st.dim("Learning skipped (content-only change)."))
+			return engine.LearnResult{EditRatio: lr.EditRatio, SkippedLearning: true}
+		}
+		ans := strings.TrimSpace(ansLine)
+		switch strings.ToLower(ans) {
+		case "", "content", "skip", "n", "no":
+			fmt.Fprintf(stderr, "  %s\n", st.dim("Learning skipped (content-only change)."))
+			return engine.LearnResult{EditRatio: lr.EditRatio, SkippedLearning: true}
+		case "l", "learn":
+			lr2, err2 := eng.LearnFromEditWithMode(ctx, base, edited, docType, "", engine.LearnModeForce)
+			if err2 == nil {
+				printLearnNote(stderr, st, lr2)
+				return lr2
+			}
+			return engine.LearnResult{}
+		default:
+			lr2, err2 := eng.LearnFromEditWithMode(ctx, base, edited, docType, ans, engine.LearnModeForce)
+			if err2 == nil {
+				printLearnNote(stderr, st, lr2)
+				return lr2
+			}
+			return engine.LearnResult{}
+		}
+	}
+	printLearnNote(stderr, st, lr)
+	return lr
+}
+
+// parseEditCommand parses e, e2, e 2, e <text> [| <reason>], edit, ed, w, w <text> [| <reason>].
+func parseEditCommand(input string) (mode string, optIdx int, inlineText, reason string, learnMode engine.LearnMode, ok bool) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
-		return "", 0, "", false
+		return "", 0, "", "", engine.LearnModeAuto, false
 	}
 	fields := strings.Fields(trimmed)
 	head := strings.ToLower(fields[0])
@@ -585,48 +660,50 @@ func parseEditCommand(input string) (mode string, optIdx int, inlineText string,
 	switch head {
 	case "w", "own", "write":
 		if len(fields) == 1 {
-			return "write", 1, "", true
+			return "write", 1, "", "", engine.LearnModeAuto, true
 		}
 		rest := strings.TrimSpace(trimmed[len(fields[0]):])
-		return "write", 1, rest, true
+		text, rsn, lm := splitInlineReason(rest)
+		return "write", 1, text, rsn, lm, true
 	case "e", "edit":
 		if len(fields) == 1 {
-			return "edit", 1, "", true
+			return "edit", 1, "", "", engine.LearnModeAuto, true
 		}
 		if len(fields) == 2 {
 			if n, err := strconv.Atoi(fields[1]); err == nil {
-				return "edit", n, "", true
+				return "edit", n, "", "", engine.LearnModeAuto, true
 			}
 		}
-		// Inline edit text: `e My revised sentence here`
+		// Inline edit text: `e My revised sentence here [| reason]`
 		rest := strings.TrimSpace(trimmed[len(fields[0]):])
-		return "edit", 1, rest, true
+		text, rsn, lm := splitInlineReason(rest)
+		return "edit", 1, text, rsn, lm, true
 	case "ed", "editor":
 		if len(fields) == 1 {
-			return "editor", 1, "", true
+			return "editor", 1, "", "", engine.LearnModeAuto, true
 		}
 		if len(fields) == 2 {
 			if n, err := strconv.Atoi(fields[1]); err == nil {
-				return "editor", n, "", true
+				return "editor", n, "", "", engine.LearnModeAuto, true
 			}
 		}
-		return "", 0, "", false
+		return "", 0, "", "", engine.LearnModeAuto, false
 	}
 
 	// Compact forms: e2, ed2
 	if len(fields) == 1 {
 		if strings.HasPrefix(head, "ed") && len(head) > 2 {
 			if n, err := strconv.Atoi(head[2:]); err == nil {
-				return "editor", n, "", true
+				return "editor", n, "", "", engine.LearnModeAuto, true
 			}
 		}
 		if strings.HasPrefix(head, "e") && len(head) > 1 {
 			if n, err := strconv.Atoi(head[1:]); err == nil {
-				return "edit", n, "", true
+				return "edit", n, "", "", engine.LearnModeAuto, true
 			}
 		}
 	}
-	return "", 0, "", false
+	return "", 0, "", "", engine.LearnModeAuto, false
 }
 
 func collectAcceptedBefore(accepted []string, has []bool, limit int) []string {
@@ -661,15 +738,15 @@ func printLearnNote(w io.Writer, st styler, lr engine.LearnResult) {
 func printInteractiveHelp(w io.Writer, st styler) {
 	fmt.Fprintln(w, st.dim(`
   Shortcuts:
-    Enter / 1-5     Accept that option (picking 2+ also teaches your preference)
-    <any text>      Give feedback directly (e.g. "shorter", "less formal", "drop 'however'")
-    e / e2 / e ...  Edit option 1 (or 2) — inline in line mode, $EDITOR in paragraph mode, or `+"`e your text`"+`
-    w / w <text>    Write your own phrasing when none of the options fit (learns from the diff)
-    ed / ed2        Open option 1 (or 2) in $EDITOR (learns from the diff)
-    m               Generate fresh options avoiding previous ones
-    k               Keep original source text as-is (learns from keeping it)
-    u               Switch remaining units between paragraph and line mode
-    b / s / q       Back one unit / skip unit / finish & print accepted text`))
+    Enter / 1-5              Accept that option (picking 2+ also teaches your preference)
+    <any text>               Give feedback directly (e.g. "shorter", "less formal", "drop 'however'")
+    e / e2 / e <text>        Edit option 1 (or 2); append `+"`| <reason>`"+` to explain why or `+"`| content`"+` to skip learning
+    w / w <text> [| reason]  Write your own phrasing when none of the options fit (`+"`| content`"+` skips learning)
+    ed / ed2                 Open option 1 (or 2) in $EDITOR
+    m                        Generate fresh options avoiding previous ones
+    k                        Keep original source text as-is
+    u                        Switch remaining units between paragraph and line mode
+    b / s / q                Back one unit / skip unit / finish & print accepted text`))
 }
 
 func editInExternalEditor(initial string) (string, error) {

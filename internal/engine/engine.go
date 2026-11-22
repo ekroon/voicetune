@@ -50,13 +50,47 @@ type ProposeResult struct {
 	UsedEmbeddings  bool        `json:"used_embeddings"`
 }
 
+// LearnMode controls whether an edit triggers style-rule extraction and golden-pair storage.
+type LearnMode string
+
+const (
+	LearnModeAuto  LearnMode = "auto"  // Learn for phrasing edits or explained edits; request clarification on large unexplained divergences
+	LearnModeSkip  LearnMode = "skip"  // Content/scope change only; skip saving rules and golden pair
+	LearnModeForce LearnMode = "force" // Learn from the diff even if it diverges substantially without a note
+)
+
 // LearnResult summarizes what was extracted and saved from user feedback/edits/choices.
 type LearnResult struct {
-	AddedRules      []voice.Rule `json:"added_rules,omitempty"`
-	ReinforcedRules []voice.Rule `json:"reinforced_rules,omitempty"`
-	AvoidedPhrases  []string     `json:"avoided_phrases,omitempty"`
-	SavedGoldenPair bool         `json:"saved_golden_pair"`
-	EditRatio       float64      `json:"edit_ratio,omitempty"`
+	AddedRules          []voice.Rule `json:"added_rules,omitempty"`
+	ReinforcedRules     []voice.Rule `json:"reinforced_rules,omitempty"`
+	AvoidedPhrases      []string     `json:"avoided_phrases,omitempty"`
+	SavedGoldenPair     bool         `json:"saved_golden_pair"`
+	EditRatio           float64      `json:"edit_ratio,omitempty"`
+	SkippedLearning     bool         `json:"skipped_learning,omitempty"`
+	NeedsClarification  bool         `json:"needs_clarification,omitempty"`
+	ClarificationPrompt string       `json:"clarification_prompt,omitempty"`
+}
+
+// IsHighDivergenceEdit detects when the user's edited/custom text differs so much from the
+// proposal that it likely includes a content or scope change rather than a pure style tweak.
+func IsHighDivergenceEdit(proposed, edited string) (float64, bool) {
+	ratio := voice.WordEditRatio(proposed, edited)
+	if ratio >= 0.55 {
+		return ratio, true
+	}
+	pw := len(strings.Fields(proposed))
+	ew := len(strings.Fields(edited))
+	diff := pw - ew
+	if diff < 0 {
+		diff = -diff
+	}
+	if pw > 0 && ew > 0 && diff >= 8 {
+		scale := float64(ew) / float64(pw)
+		if scale >= 2.2 || scale <= 0.45 {
+			return ratio, true
+		}
+	}
+	return ratio, false
 }
 
 // Engine coordinates Copilot API generation, Decisions API scoring, retrieval, and learning.
@@ -247,16 +281,39 @@ func (e *Engine) LearnFromFeedback(ctx context.Context, feedback, docType, curre
 	return res, nil
 }
 
-// LearnFromEdit stores a golden before->after pair and distills concrete style lessons from the diff.
+// LearnFromEdit stores a golden before->after pair and distills concrete style lessons from the diff,
+// requesting clarification on large unexplained divergences so content changes do not become style rules.
 func (e *Engine) LearnFromEdit(ctx context.Context, proposed, edited, docType, note string) (LearnResult, error) {
+	return e.LearnFromEditWithMode(ctx, proposed, edited, docType, note, LearnModeAuto)
+}
+
+// LearnFromEditWithMode learns from an edit according to the requested LearnMode.
+func (e *Engine) LearnFromEditWithMode(ctx context.Context, proposed, edited, docType, note string, mode LearnMode) (LearnResult, error) {
 	proposed = strings.TrimSpace(proposed)
 	edited = strings.TrimSpace(edited)
+	note = strings.TrimSpace(note)
+	if mode == "" {
+		mode = LearnModeAuto
+	}
+
 	var res LearnResult
 	if edited == "" {
 		return res, nil
 	}
-	res.EditRatio = voice.WordEditRatio(proposed, edited)
+	ratio, diverged := IsHighDivergenceEdit(proposed, edited)
+	res.EditRatio = ratio
 	if proposed == "" || strings.EqualFold(proposed, edited) {
+		return res, nil
+	}
+
+	if mode == LearnModeSkip {
+		res.SkippedLearning = true
+		return res, nil
+	}
+
+	if mode == LearnModeAuto && note == "" && diverged {
+		res.NeedsClarification = true
+		res.ClarificationPrompt = "This phrasing diverges substantially from the proposal. Was this a content/scope change for this passage only (skip learning), or a reusable style preference (give a short reason so the rule is accurate)?"
 		return res, nil
 	}
 
@@ -264,7 +321,7 @@ func (e *Engine) LearnFromEdit(ctx context.Context, proposed, edited, docType, n
 		res.SavedGoldenPair = true
 	}
 
-	if res.EditRatio < 0.05 {
+	if res.EditRatio < 0.05 && note == "" {
 		return res, nil
 	}
 
@@ -274,8 +331,8 @@ func (e *Engine) LearnFromEdit(ctx context.Context, proposed, edited, docType, n
 		truncateForPrompt(proposed, 800),
 		truncateForPrompt(edited, 800),
 	)
-	if strings.TrimSpace(note) != "" {
-		prompt += "\n\nUser note: " + strings.TrimSpace(note)
+	if note != "" {
+		prompt += "\n\nUser's stated reason for the change (anchor any extracted rule to this reason): " + note
 	}
 	extracted, err := e.extractRulesViaLLM(ctx, prompt, docType)
 	if err == nil {
@@ -733,7 +790,9 @@ Rules:
 - Keep each rule short (under 18 words), domain-agnostic, and reusable on future writing.
 - Strip out one-off topic nouns, system names, or verbatim draft quotes (e.g. turn "start with the flag" into "Lead directly with the key action or proposal instead of a formal intro").
 - Never quote literal rejected clauses inside a rule.
-- If the feedback is purely about factual content with no style lesson, return an empty rules array.
+- Separate content/scope changes from style preferences: NEVER invent a rule forbidding topics, technical details, or limitations just because the user omitted or replaced them in one passage.
+- When the user provides an explicit reason/note, anchor any extracted rule strictly to that reason rather than guessing unrelated rules from omitted facts.
+- If the edit or feedback is purely about WHAT to say (content/scope) with no reusable style lesson, return an empty rules array.
 - Only include "avoid_phrases" for explicit buzzwords, AI clichés, emojis, or robotic filler phrases (1-3 words max, e.g. "leverage", "streamline", "moreover") — never ordinary domain phrases or full clauses.
 - Default doc_type to "all" for general tone, voice, conciseness, or phrasing rules; only scope doc_type (e.g. "slack", "github-issue", "proposal", "status-update", "discussion", "technical") when the rule is truly format-specific (like Slack TL;DR placement or issue headings).
 Return JSON only: {"rules": [{"rule": "...", "doc_type": "all"}], "avoid_phrases": ["..."]}. Limit to at most 3 rules.`

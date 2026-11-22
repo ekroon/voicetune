@@ -149,12 +149,40 @@ func TestLearnAndSyncPipeline(t *testing.T) {
 		t.Fatalf("unexpected learn result: %+v", lr)
 	}
 
-	editRes, err := eng.LearnFromEdit(ctx, "We should utilize this feature.", "Just flip the flag for 5 minutes.", "slack", "")
+	// High-divergence edit without a reason requests clarification instead of guessing a rule.
+	clarifyRes, err := eng.LearnFromEdit(ctx, "We should utilize this feature.", "Just flip the flag for 5 minutes.", "slack", "")
 	if err != nil {
 		t.Fatalf("LearnFromEdit error: %v", err)
 	}
-	if !editRes.SavedGoldenPair {
-		t.Fatalf("expected golden pair saved")
+	if !clarifyRes.NeedsClarification || clarifyRes.SavedGoldenPair {
+		t.Fatalf("expected high-divergence unexplained edit to request clarification, got %+v", clarifyRes)
+	}
+
+	// Explicit skip mode skips saving both golden pairs and rules.
+	skipRes, err := eng.LearnFromEditWithMode(ctx, "We should utilize this feature.", "Just flip the flag for 5 minutes.", "slack", "", LearnModeSkip)
+	if err != nil {
+		t.Fatalf("LearnFromEditWithMode skip error: %v", err)
+	}
+	if !skipRes.SkippedLearning || skipRes.SavedGoldenPair {
+		t.Fatalf("expected skip mode to skip learning, got %+v", skipRes)
+	}
+
+	// Providing a reason in 1 step (or LearnModeForce) learns immediately.
+	editRes, err := eng.LearnFromEdit(ctx, "We should utilize this feature.", "Just flip the flag for 5 minutes.", "slack", "be direct instead of abstract")
+	if err != nil {
+		t.Fatalf("LearnFromEdit with reason error: %v", err)
+	}
+	if !editRes.SavedGoldenPair || editRes.NeedsClarification {
+		t.Fatalf("expected golden pair saved when reason is provided, got %+v", editRes)
+	}
+
+	// Small phrasing tweak learns automatically without needing clarification.
+	smallRes, err := eng.LearnFromEdit(ctx, "Flip the feature flag for five minutes and watch what happens.", "Flip the feature flag for 5 minutes and see what happens.", "slack", "")
+	if err != nil {
+		t.Fatalf("LearnFromEdit small edit error: %v", err)
+	}
+	if smallRes.NeedsClarification || !smallRes.SavedGoldenPair {
+		t.Fatalf("expected small style edit to learn automatically, got %+v", smallRes)
 	}
 
 	plan, err := eng.PlanSync(ctx, SyncOptions{})

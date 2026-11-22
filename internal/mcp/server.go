@@ -18,12 +18,13 @@ import (
 )
 
 const (
-	protocolVersion   = "2024-11-05"
+	protocolVersion    = "2024-11-05"
 	serverInstructions = "Use voicetune whenever the user asks to write, draft, or rewrite text in their personal voice or style. " +
 		"Start multi-paragraph or line-by-line drafts with voice_start_session; use voice_propose for a single passage or quick rewrite. " +
-		"Always give the user the option to pick a proposal, give feedback to revise, or supply their own phrasing if none of the options fit. " +
+		"Always give the user the option to pick a proposal, give feedback to revise, or supply their own phrasing (with an optional reason in one message, or marked content-only via learn_mode=\"skip\") if none of the options fit. " +
 		"Learn at the same time: whenever the user picks an option, critiques tone or wording, asks for a revision, or supplies their own phrasing/edit, " +
 		"call voice_feedback (with the active session_id, or standalone with proposed_text/edited_text/rejected_texts/feedback) so preferences persist across future sessions and show briefly what was learned. " +
+		"IMPORTANT: If voice_feedback returns needs_clarification=true with a pending_edit_id (because the user's phrasing diverged heavily with no stated reason), do NOT assume a style rule — ask the user whether it was a content/scope change only or a reusable style preference and why, then resolve it with voice_feedback(action=\"clarify\", pending_edit_id=..., learn_mode=\"skip\"|\"force\", feedback=...). " +
 		"When the user wants to promote learned rules into their voice skill or agent files, preview with voice_sync_skill(apply=false) and apply using the returned plan_id after confirmation."
 )
 
@@ -61,9 +62,17 @@ type draftSession struct {
 	CurrentRounds  int
 }
 
+type pendingEdit struct {
+	ID       string
+	Proposed string
+	Edited   string
+	DocType  string
+}
+
 const (
-	maxSessions  = 64
-	maxSyncPlans = 16
+	maxSessions     = 64
+	maxSyncPlans    = 16
+	maxPendingEdits = 32
 )
 
 // Server implements an MCP JSON-RPC 2.0 server over stdio exposing voicetune tools and resources.
@@ -75,6 +84,8 @@ type Server struct {
 	sessionOrder []string
 	syncPlans    map[string]engine.SyncPlan
 	syncOrder    []string
+	pendingEdits map[string]pendingEdit
+	pendingOrder []string
 }
 
 // NewServer creates a new stdio MCP server backed by eng.
@@ -83,10 +94,11 @@ func NewServer(eng *engine.Engine, version string) *Server {
 		version = "0.1.0"
 	}
 	return &Server{
-		Engine:    eng,
-		Version:   version,
-		sessions:  make(map[string]*draftSession),
-		syncPlans: make(map[string]engine.SyncPlan),
+		Engine:       eng,
+		Version:      version,
+		sessions:     make(map[string]*draftSession),
+		syncPlans:    make(map[string]engine.SyncPlan),
+		pendingEdits: make(map[string]pendingEdit),
 	}
 }
 
@@ -419,10 +431,23 @@ func (s *Server) toolPropose(ctx context.Context, rawArgs json.RawMessage) (any,
 	})
 }
 
+func parseLearnMode(s string) (engine.LearnMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return engine.LearnModeAuto, nil
+	case "skip", "content", "none":
+		return engine.LearnModeSkip, nil
+	case "force", "learn":
+		return engine.LearnModeForce, nil
+	default:
+		return "", fmt.Errorf("invalid learn_mode %q (use auto, skip, or force)", s)
+	}
+}
+
 func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
 		SessionID      string   `json:"session_id"`
-		Action         string   `json:"action"` // accept, edit, custom, revise, more, keep, skip, back, status
+		Action         string   `json:"action"` // accept, edit, custom, clarify, revise, more, keep, skip, back, status
 		SelectedOption int      `json:"selected_option"`
 		Feedback       string   `json:"feedback"`
 		EditedText     string   `json:"edited_text"`
@@ -432,6 +457,8 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 		DocType        string   `json:"doc_type"`
 		Unit           string   `json:"unit"`
 		OptionsCount   int      `json:"options_count"`
+		LearnMode      string   `json:"learn_mode"`
+		PendingEditID  string   `json:"pending_edit_id"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
@@ -439,11 +466,43 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 	if strings.TrimSpace(args.EditedText) == "" && strings.TrimSpace(args.CustomText) != "" {
 		args.EditedText = args.CustomText
 	}
+	learnMode, err := parseLearnMode(args.LearnMode)
+	if err != nil {
+		return nil, err
+	}
+
+	// Resolve a previously paused high-divergence edit clarification (works with or without session_id).
+	if strings.EqualFold(strings.TrimSpace(args.Action), "clarify") || strings.TrimSpace(args.PendingEditID) != "" {
+		peID := strings.TrimSpace(args.PendingEditID)
+		if peID == "" {
+			return nil, errors.New("pending_edit_id is required for action=clarify")
+		}
+		pe, ok := s.popPendingEdit(peID)
+		if !ok {
+			return nil, fmt.Errorf("pending_edit_id %q not found or already resolved", peID)
+		}
+		if learnMode == engine.LearnModeSkip || (args.LearnMode == "" && strings.TrimSpace(args.Feedback) == "") {
+			return map[string]any{
+				"pending_edit_id": peID,
+				"learned":         engine.LearnResult{SkippedLearning: true},
+				"stats":           s.Engine.Store.Stats(),
+			}, nil
+		}
+		lr, err := s.Engine.LearnFromEditWithMode(ctx, pe.Proposed, pe.Edited, pe.DocType, args.Feedback, engine.LearnModeForce)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"pending_edit_id": peID,
+			"learned":         lr,
+			"stats":           s.Engine.Store.Stats(),
+		}, nil
+	}
 
 	// Standalone feedback (outside a session).
 	if args.SessionID == "" {
 		if strings.TrimSpace(args.EditedText) != "" && strings.TrimSpace(args.ProposedText) != "" {
-			lr, err := s.Engine.LearnFromEdit(ctx, args.ProposedText, args.EditedText, args.DocType, args.Feedback)
+			lr, err := s.Engine.LearnFromEditWithMode(ctx, args.ProposedText, args.EditedText, args.DocType, args.Feedback, learnMode)
 			if err != nil {
 				return nil, err
 			}
@@ -454,7 +513,15 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 				FirstTryAccept: false,
 				EditRatio:      voice.WordEditRatio(args.ProposedText, args.EditedText),
 			})
-			return map[string]any{"learned": lr, "stats": s.Engine.Store.Stats()}, nil
+			out := map[string]any{"learned": lr, "stats": s.Engine.Store.Stats()}
+			if lr.NeedsClarification {
+				out["pending_edit_id"] = s.putPendingEdit(pendingEdit{
+					Proposed: args.ProposedText,
+					Edited:   args.EditedText,
+					DocType:  args.DocType,
+				})
+			}
+			return out, nil
 		}
 		if strings.TrimSpace(args.ProposedText) != "" && (len(args.RejectedTexts) > 0 || strings.EqualFold(strings.TrimSpace(args.Action), "accept")) {
 			var lr engine.LearnResult
@@ -554,6 +621,7 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 	}
 
 	var learnRes engine.LearnResult
+	pendingEditID := ""
 	switch action {
 	case "accept":
 		idx := args.SelectedOption
@@ -608,7 +676,14 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 		}
 		sess.Accepted[sess.CurrentIndex] = edited
 		sess.HasAccepted[sess.CurrentIndex] = true
-		learnRes, _ = s.Engine.LearnFromEdit(ctx, base, edited, sess.DocType, args.Feedback)
+		learnRes, _ = s.Engine.LearnFromEditWithMode(ctx, base, edited, sess.DocType, args.Feedback, learnMode)
+		if learnRes.NeedsClarification {
+			pendingEditID = s.putPendingEdit(pendingEdit{
+				Proposed: base,
+				Edited:   edited,
+				DocType:  sess.DocType,
+			})
+		}
 		_ = s.Engine.Store.RecordEvent(voice.UnitEvent{
 			DocType:        sess.DocType,
 			UnitMode:       string(sess.UnitMode),
@@ -629,7 +704,14 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 		if len(sess.LastOptions) > 0 {
 			base = sess.LastOptions[0].Text
 			baseScore = sess.LastOptions[0].DecisionScore
-			learnRes, _ = s.Engine.LearnFromEdit(ctx, base, orig, sess.DocType, "kept original wording")
+			learnRes, _ = s.Engine.LearnFromEditWithMode(ctx, base, orig, sess.DocType, args.Feedback, learnMode)
+			if learnRes.NeedsClarification {
+				pendingEditID = s.putPendingEdit(pendingEdit{
+					Proposed: base,
+					Edited:   orig,
+					DocType:  sess.DocType,
+				})
+			}
 		}
 		_ = s.Engine.Store.RecordEvent(voice.UnitEvent{
 			DocType:        sess.DocType,
@@ -685,13 +767,17 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 	}
 
 	if sess.CurrentIndex >= len(sess.Units) {
-		return map[string]any{
+		out := map[string]any{
 			"session_id": sess.ID,
 			"done":       true,
 			"learned":    learnRes,
 			"final_text": voice.JoinByParagraph(sess.Units, sess.Accepted, sess.HasAccepted, sess.UnitMode),
 			"stats":      s.Engine.Store.Stats(),
-		}, nil
+		}
+		if pendingEditID != "" {
+			out["pending_edit_id"] = pendingEditID
+		}
+		return out, nil
 	}
 
 	next, err := s.proposeCurrentUnit(ctx, sess, "")
@@ -699,6 +785,9 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 		return nil, err
 	}
 	next["learned"] = learnRes
+	if pendingEditID != "" {
+		next["pending_edit_id"] = pendingEditID
+	}
 	return next, nil
 }
 
@@ -1046,6 +1135,31 @@ func (s *Server) popSyncPlan(id string) (engine.SyncPlan, bool) {
 	return plan, ok
 }
 
+func (s *Server) putPendingEdit(pe pendingEdit) string {
+	id := randomID("pe_")
+	pe.ID = id
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingOrder) >= maxPendingEdits {
+		evict := s.pendingOrder[0]
+		s.pendingOrder = s.pendingOrder[1:]
+		delete(s.pendingEdits, evict)
+	}
+	s.pendingOrder = append(s.pendingOrder, id)
+	s.pendingEdits[id] = pe
+	return id
+}
+
+func (s *Server) popPendingEdit(id string) (pendingEdit, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pe, ok := s.pendingEdits[id]
+	if ok {
+		delete(s.pendingEdits, id)
+	}
+	return pe, ok
+}
+
 func (ds *draftSession) advance() {
 	ds.CurrentIndex++
 	ds.CurrentRounds = 0
@@ -1123,10 +1237,20 @@ func readMessage(r *bufio.Reader) ([]byte, bool, error) {
 	}
 }
 
-func formatLearnSummary(v any) string {
+func formatLearnSummary(v any, pendingEditID string) string {
 	lr, ok := v.(engine.LearnResult)
 	if !ok {
 		return ""
+	}
+	if lr.NeedsClarification {
+		if pendingEditID != "" {
+			return fmt.Sprintf("Clarification needed (pending_edit_id: %s): %s Ask the user if this was content-only (call voice_feedback with action=\"clarify\", pending_edit_id=%q, learn_mode=\"skip\") or a style preference (call voice_feedback with action=\"clarify\", pending_edit_id=%q, feedback=\"<reason>\").",
+				pendingEditID, lr.ClarificationPrompt, pendingEditID, pendingEditID)
+		}
+		return "Clarification needed: " + lr.ClarificationPrompt
+	}
+	if lr.SkippedLearning {
+		return "Learning skipped (content-only change)."
 	}
 	var parts []string
 	if len(lr.AddedRules) > 0 {
@@ -1159,7 +1283,8 @@ func summarizeToolResult(name string, result any) string {
 	if m, ok := result.(map[string]any); ok {
 		switch name {
 		case "voice_start_session", "voice_feedback":
-			learnedLine := formatLearnSummary(m["learned"])
+			peID, _ := m["pending_edit_id"].(string)
+			learnedLine := formatLearnSummary(m["learned"], peID)
 			if done, _ := m["done"].(bool); done {
 				ft, _ := m["final_text"].(string)
 				sid, _ := m["session_id"].(string)
@@ -1296,7 +1421,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "voice_feedback",
-			"description": "ALWAYS call when the user picks an option, critiques tone/wording, asks for a revision, or supplies their own phrasing because none of the options fit (action=custom or edit with edited_text). Works in a session or standalone, immediately persists learned style rules, avoided phrases, and golden edit pairs so future drafts converge faster, and reports what was learned. Also supports session back/status.",
+			"description": "ALWAYS call when the user picks an option, critiques tone/wording, asks for a revision, or supplies their own phrasing because none of the options fit (action=custom or edit with edited_text, optionally with feedback explaining why or learn_mode=skip for content-only changes). If the response returns needs_clarification=true with pending_edit_id, ask the user why they changed it (content-only vs style reason) and follow up with action=clarify + pending_edit_id. Works in a session or standalone, persists learned style rules, avoided phrases, and golden edit pairs, and reports what was learned. Also supports session back/status.",
 			"annotations": map[string]any{
 				"readOnlyHint":    false,
 				"destructiveHint": false,
@@ -1307,13 +1432,15 @@ func toolDefinitions() []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"session_id":      map[string]any{"type": "string", "description": "Session ID from voice_start_session (omit for standalone feedback/edits/choices)"},
-					"action":          map[string]any{"type": "string", "enum": []string{"accept", "edit", "custom", "revise", "more", "keep", "skip", "back", "status"}},
+					"action":          map[string]any{"type": "string", "enum": []string{"accept", "edit", "custom", "clarify", "revise", "more", "keep", "skip", "back", "status"}},
 					"selected_option": map[string]any{"type": "integer", "minimum": 1, "description": "1-based option index when action=accept or edit"},
-					"feedback":        map[string]any{"type": "string", "description": "Natural-language critique or style preference (also honored alongside action=accept, edit, or custom)"},
+					"feedback":        map[string]any{"type": "string", "description": "Natural-language critique, style preference, or reason for an edit/custom phrasing (can be supplied in 1 step alongside edited_text/custom_text, or with action=clarify)"},
 					"edited_text":     map[string]any{"type": "string", "description": "User's edited version or own phrasing when action=edit or custom"},
 					"custom_text":     map[string]any{"type": "string", "description": "Alias for edited_text when the user supplies their own phrasing"},
 					"proposed_text":   map[string]any{"type": "string", "description": "Original or chosen AI proposal when sending standalone edit, custom phrasing, choice, or feedback"},
 					"rejected_texts":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Unchosen option texts when recording a standalone choice from voice_propose"},
+					"learn_mode":      map[string]any{"type": "string", "enum": []string{"auto", "skip", "force"}, "description": "Controls learning on edits/custom phrasing: auto (default; asks clarification on large unexplained divergences), skip (content/scope change only — do not learn), force (learn from diff even without a reason)"},
+					"pending_edit_id": map[string]any{"type": "string", "description": "Pending edit ID returned when needs_clarification=true; pass with action=clarify plus learn_mode=skip or feedback=<reason>"},
 					"doc_type":        docTypeProp,
 					"unit":            map[string]any{"type": "string", "enum": []string{"paragraph", "line"}, "description": "Switch remaining session units to paragraph or line mode"},
 					"options_count":   map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "description": "Update options_count for subsequent proposals in this session"},

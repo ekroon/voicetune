@@ -40,8 +40,31 @@ func TestSplitUnitsParagraphAndLinePreservingCode(t *testing.T) {
 	if lines[0].Original != "First sentence." || lines[1].Original != "Second sentence." {
 		t.Fatalf("unexpected line split: %+v", lines)
 	}
-	if !lines[2].IsFixed {
-		t.Fatalf("expected code block fixed in line mode")
+	if !lines[2].IsFixed || lines[2].FixedKind != "code" {
+		t.Fatalf("expected code block fixed in line mode: %+v", lines[2])
+	}
+}
+
+func TestSplitUnitsPreservesMarkdownHeadings(t *testing.T) {
+	src := "# voicetune\n\nIntro paragraph.\n\n## Install\nRun the script.\n\n```bash\n# shell comment inside code block\necho ok\n```"
+	units := SplitUnits(src, UnitParagraph)
+	if len(units) != 5 {
+		t.Fatalf("expected 5 units (heading, intro, heading, body, code), got %d: %+v", len(units), units)
+	}
+	if !units[0].IsFixed || units[0].FixedKind != "heading" || units[0].Original != "# voicetune" {
+		t.Fatalf("expected unit 0 to be fixed heading, got %+v", units[0])
+	}
+	if units[1].IsFixed || units[1].Original != "Intro paragraph." {
+		t.Fatalf("expected unit 1 to be draftable intro, got %+v", units[1])
+	}
+	if !units[2].IsFixed || units[2].FixedKind != "heading" || units[2].Original != "## Install" {
+		t.Fatalf("expected unit 2 to be fixed heading, got %+v", units[2])
+	}
+	if units[3].IsFixed || units[3].Original != "Run the script." {
+		t.Fatalf("expected unit 3 to be draftable body, got %+v", units[3])
+	}
+	if !units[4].IsFixed || units[4].FixedKind != "code" || !strings.Contains(units[4].Original, "# shell comment") {
+		t.Fatalf("expected code block containing # comment to stay intact, got %+v", units[4])
 	}
 }
 

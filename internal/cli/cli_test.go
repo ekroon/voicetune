@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ekroon/voicetune/internal/engine"
 )
 
 func TestInitAndRulesCLI(t *testing.T) {
@@ -75,22 +77,27 @@ func TestParseEditCommand(t *testing.T) {
 		wantMode   string
 		wantIdx    int
 		wantInline string
+		wantReason string
+		wantLearn  engine.LearnMode
 		wantOK     bool
 	}{
-		{"e", "edit", 1, "", true},
-		{"e2", "edit", 2, "", true},
-		{"e 3", "edit", 3, "", true},
-		{"ed", "editor", 1, "", true},
-		{"ed2", "editor", 2, "", true},
-		{"ed 2", "editor", 2, "", true},
-		{"e Flip it for five minutes.", "edit", 1, "Flip it for five minutes.", true},
-		{"make it shorter", "", 0, "", false},
+		{"e", "edit", 1, "", "", engine.LearnModeAuto, true},
+		{"e2", "edit", 2, "", "", engine.LearnModeAuto, true},
+		{"e 3", "edit", 3, "", "", engine.LearnModeAuto, true},
+		{"ed", "editor", 1, "", "", engine.LearnModeAuto, true},
+		{"ed2", "editor", 2, "", "", engine.LearnModeAuto, true},
+		{"ed 2", "editor", 2, "", "", engine.LearnModeAuto, true},
+		{"e Flip it for five minutes.", "edit", 1, "Flip it for five minutes.", "", engine.LearnModeAuto, true},
+		{"w Keep it plain. | simpler words", "write", 1, "Keep it plain.", "simpler words", engine.LearnModeForce, true},
+		{"w Different scope here. | content", "write", 1, "Different scope here.", "", engine.LearnModeSkip, true},
+		{"e Shorter intro. | less hype", "edit", 1, "Shorter intro.", "less hype", engine.LearnModeForce, true},
+		{"make it shorter", "", 0, "", "", engine.LearnModeAuto, false},
 	}
 	for _, tc := range cases {
-		mode, idx, inline, ok := parseEditCommand(tc.in)
-		if ok != tc.wantOK || mode != tc.wantMode || idx != tc.wantIdx || inline != tc.wantInline {
-			t.Fatalf("parseEditCommand(%q) = (%q,%d,%q,%v), want (%q,%d,%q,%v)",
-				tc.in, mode, idx, inline, ok, tc.wantMode, tc.wantIdx, tc.wantInline, tc.wantOK)
+		mode, idx, inline, reason, lm, ok := parseEditCommand(tc.in)
+		if ok != tc.wantOK || mode != tc.wantMode || idx != tc.wantIdx || inline != tc.wantInline || reason != tc.wantReason || lm != tc.wantLearn {
+			t.Fatalf("parseEditCommand(%q) = (%q,%d,%q,%q,%q,%v), want (%q,%d,%q,%q,%q,%v)",
+				tc.in, mode, idx, inline, reason, lm, ok, tc.wantMode, tc.wantIdx, tc.wantInline, tc.wantReason, tc.wantLearn, tc.wantOK)
 		}
 	}
 }
