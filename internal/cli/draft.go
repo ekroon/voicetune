@@ -166,18 +166,19 @@ func runAutoDraft(
 	var accepted []string
 	var details []autoUnitResult
 
-	for _, u := range units {
+	for i, u := range units {
 		if u.IsFixed {
 			accepted = append(accepted, u.Original)
 			details = append(details, autoUnitResult{Index: u.Index, Original: u.Original, Chosen: u.Original, Score: 100})
 			continue
 		}
 		res, err := eng.Propose(ctx, engine.ProposeRequest{
-			Idea:          u.Original,
-			DocType:       docType,
-			UnitMode:      unitMode,
-			OptionsCount:  cfg.options,
-			PriorAccepted: accepted,
+			Idea:            u.Original,
+			DocType:         docType,
+			UnitMode:        unitMode,
+			OptionsCount:    cfg.options,
+			PriorAccepted:   accepted,
+			UpcomingContext: collectUpcomingAfter(units, i, 3),
 		})
 		if err != nil {
 			return fmt.Errorf("unit %d: %w", u.Index+1, err)
@@ -289,13 +290,14 @@ func runInteractiveDraft(
 
 				var err error
 				res, err = eng.Propose(ctx, engine.ProposeRequest{
-					Idea:           u.Original,
-					DocType:        docType,
-					UnitMode:       unitMode,
-					OptionsCount:   cfg.options,
-					PriorAccepted:  prior,
-					FeedbackNotes:  feedbackNotes,
-					RejectedDrafts: rejectedDrafts,
+					Idea:            u.Original,
+					DocType:         docType,
+					UnitMode:        unitMode,
+					OptionsCount:    cfg.options,
+					PriorAccepted:   prior,
+					UpcomingContext: collectUpcomingAfter(units, i, 3),
+					FeedbackNotes:   feedbackNotes,
+					RejectedDrafts:  rejectedDrafts,
 				})
 				if st.color {
 					_, _ = fmt.Fprint(stderr, "\r\x1b[2K")
@@ -711,6 +713,16 @@ func collectAcceptedBefore(accepted []string, has []bool, limit int) []string {
 	for k := 0; k < limit && k < len(accepted); k++ {
 		if has[k] && strings.TrimSpace(accepted[k]) != "" {
 			out = append(out, accepted[k])
+		}
+	}
+	return out
+}
+
+func collectUpcomingAfter(units []voice.Unit, currentIdx, maxCount int) []string {
+	var out []string
+	for k := currentIdx + 1; k < len(units) && len(out) < maxCount; k++ {
+		if t := strings.TrimSpace(units[k].Original); t != "" {
+			out = append(out, t)
 		}
 	}
 	return out

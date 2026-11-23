@@ -202,3 +202,49 @@ func TestLearnAndSyncPipeline(t *testing.T) {
 		t.Fatalf("updated profile missing expected rule: %q (err=%v)", string(raw), err)
 	}
 }
+
+func TestWriterPromptIncludesUpcomingCodeBlockAndShortLeadInHint(t *testing.T) {
+	req := ProposeRequest{
+		Idea:            "Or build from source:",
+		DocType:         "technical",
+		UnitMode:        voice.UnitParagraph,
+		OptionsCount:    3,
+		PriorAccepted:   []string{"## Install", "```bash\n./install.sh\n```"},
+		UpcomingContext: []string{"```bash\ngo install github.com/ekroon/voicetune@latest\n```", "Verify auth and voice auto-detection:"},
+	}
+	prompt := buildWriterUserPrompt(req, "technical", 3)
+	if !strings.Contains(prompt, "Upcoming document context") {
+		t.Fatalf("expected upcoming context section in prompt:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "go install github.com/ekroon/voicetune@latest") {
+		t.Fatalf("expected upcoming code block in prompt:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "short lead-in") {
+		t.Fatalf("expected short lead-in structural note in prompt:\n%s", prompt)
+	}
+
+	normalReq := ProposeRequest{
+		Idea:            "This paragraph explains how the caching layer avoids duplicate network requests across parallel workers while keeping invalidation predictable when settings change.",
+		DocType:         "technical",
+		UnitMode:        voice.UnitParagraph,
+		UpcomingContext: []string{"Next prose paragraph."},
+	}
+	normalPrompt := buildWriterUserPrompt(normalReq, "technical", 3)
+	if strings.Contains(normalPrompt, "short lead-in") {
+		t.Fatalf("did not expect short lead-in note for normal paragraph:\n%s", normalPrompt)
+	}
+
+	qs := buildDecisionQuestions(voice.Profile{Name: "demo"}, "technical", []voice.Rule{{Text: "Link public repos when referencing examples"}}, nil)
+	var foundRuleQ bool
+	for _, q := range qs {
+		if q.Name == "follows_learned_rules" {
+			foundRuleQ = true
+			if !strings.Contains(q.Instructions, "applicable") {
+				t.Fatalf("expected follows_learned_rules to scope to applicable rules, got: %s", q.Instructions)
+			}
+		}
+	}
+	if !foundRuleQ {
+		t.Fatalf("expected follows_learned_rules question")
+	}
+}

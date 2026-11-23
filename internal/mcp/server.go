@@ -380,13 +380,14 @@ func (s *Server) toolStartSession(ctx context.Context, rawArgs json.RawMessage) 
 
 func (s *Server) toolPropose(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
-		SessionID     string   `json:"session_id"`
-		Idea          string   `json:"idea"`
-		Unit          string   `json:"unit"`
-		OptionsCount  int      `json:"options_count"`
-		DocType       string   `json:"doc_type"`
-		ExtraGuidance string   `json:"extra_guidance"`
-		PriorAccepted []string `json:"prior_accepted"`
+		SessionID       string   `json:"session_id"`
+		Idea            string   `json:"idea"`
+		Unit            string   `json:"unit"`
+		OptionsCount    int      `json:"options_count"`
+		DocType         string   `json:"doc_type"`
+		ExtraGuidance   string   `json:"extra_guidance"`
+		PriorAccepted   []string `json:"prior_accepted"`
+		UpcomingContext []string `json:"upcoming_context"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
@@ -422,12 +423,13 @@ func (s *Server) toolPropose(ctx context.Context, rawArgs json.RawMessage) (any,
 		args.OptionsCount = 5
 	}
 	return s.Engine.Propose(ctx, engine.ProposeRequest{
-		Idea:          args.Idea,
-		DocType:       args.DocType,
-		UnitMode:      unitMode,
-		OptionsCount:  args.OptionsCount,
-		PriorAccepted: args.PriorAccepted,
-		ExtraGuidance: args.ExtraGuidance,
+		Idea:            args.Idea,
+		DocType:         args.DocType,
+		UnitMode:        unitMode,
+		OptionsCount:    args.OptionsCount,
+		PriorAccepted:   args.PriorAccepted,
+		UpcomingContext: args.UpcomingContext,
+		ExtraGuidance:   args.ExtraGuidance,
 	})
 }
 
@@ -872,17 +874,24 @@ func (s *Server) proposeCurrentUnit(ctx context.Context, sess *draftSession, ext
 			prior = append(prior, sess.Accepted[k])
 		}
 	}
+	var upcoming []string
+	for k := sess.CurrentIndex + 1; k < len(sess.Units) && len(upcoming) < 3; k++ {
+		if t := strings.TrimSpace(sess.Units[k].Original); t != "" {
+			upcoming = append(upcoming, t)
+		}
+	}
 
 	sess.CurrentRounds++
 	res, err := s.Engine.Propose(ctx, engine.ProposeRequest{
-		Idea:           sess.Units[sess.CurrentIndex].Original,
-		DocType:        sess.DocType,
-		UnitMode:       sess.UnitMode,
-		OptionsCount:   sess.OptionsCount,
-		PriorAccepted:  prior,
-		FeedbackNotes:  sess.FeedbackNotes,
-		RejectedDrafts: sess.RejectedDrafts,
-		ExtraGuidance:  extraGuidance,
+		Idea:            sess.Units[sess.CurrentIndex].Original,
+		DocType:         sess.DocType,
+		UnitMode:        sess.UnitMode,
+		OptionsCount:    sess.OptionsCount,
+		PriorAccepted:   prior,
+		UpcomingContext: upcoming,
+		FeedbackNotes:   sess.FeedbackNotes,
+		RejectedDrafts:  sess.RejectedDrafts,
+		ExtraGuidance:   extraGuidance,
 	})
 	if err != nil {
 		return nil, err
@@ -1414,8 +1423,9 @@ func toolDefinitions() []map[string]any {
 					"unit":           map[string]any{"type": "string", "enum": []string{"paragraph", "line"}, "default": "paragraph"},
 					"options_count":  map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
 					"doc_type":       docTypeProp,
-					"extra_guidance": map[string]any{"type": "string"},
-					"prior_accepted": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"extra_guidance":   map[string]any{"type": "string"},
+					"prior_accepted":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"upcoming_context": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional read-only upcoming blocks (such as code blocks or following paragraphs) for grounding"},
 				},
 			},
 		},

@@ -28,14 +28,15 @@ type Candidate struct {
 
 // ProposeRequest configures generation for a single unit (line or paragraph).
 type ProposeRequest struct {
-	Idea           string         `json:"idea"`
-	DocType        string         `json:"doc_type"`
-	UnitMode       voice.UnitMode `json:"unit_mode"`
-	OptionsCount   int            `json:"options_count"`
-	PriorAccepted  []string       `json:"prior_accepted,omitempty"`
-	FeedbackNotes  []string       `json:"feedback_notes,omitempty"`
-	RejectedDrafts []string       `json:"rejected_drafts,omitempty"`
-	ExtraGuidance  string         `json:"extra_guidance,omitempty"`
+	Idea            string         `json:"idea"`
+	DocType         string         `json:"doc_type"`
+	UnitMode        voice.UnitMode `json:"unit_mode"`
+	OptionsCount    int            `json:"options_count"`
+	PriorAccepted   []string       `json:"prior_accepted,omitempty"`
+	UpcomingContext []string       `json:"upcoming_context,omitempty"`
+	FeedbackNotes   []string       `json:"feedback_notes,omitempty"`
+	RejectedDrafts  []string       `json:"rejected_drafts,omitempty"`
+	ExtraGuidance   string         `json:"extra_guidance,omitempty"`
 }
 
 // ProposeResult contains the ranked options and context metadata used to produce them.
@@ -489,7 +490,7 @@ func buildWriterSystemPrompt(
 	if unitMode == voice.UnitLine {
 		b.WriteString("- Output a SINGLE line or single sentence per option (no multi-paragraph blocks).\n")
 	} else {
-		b.WriteString("- Output a SINGLE concise paragraph per option (typically 2-4 sentences, unless the source is a heading or single-line bullet).\n")
+		b.WriteString("- Match the structural role and rough length of the source unit: output a single concise paragraph (typically 2-4 sentences) for regular prose paragraphs, a brief single line or sentence for short lead-ins/captions before a code block, list, or table, and preserve list structure when the source is a bullet list.\n")
 	}
 	_, _ = fmt.Fprintf(&b, "- Target document type: %s.\n", docType)
 	if voice.IsNonChatDocType(docType) {
@@ -498,8 +499,28 @@ func buildWriterSystemPrompt(
 	if profile.BanEmDash {
 		b.WriteString("- NEVER use em-dashes (—). Use commas or parentheses instead.\n")
 	}
-	b.WriteString("- Preserve concrete facts, technical names, and intent from the user's idea without inventing claims.\n")
+	b.WriteString("- Stay strictly grounded in the source idea and surrounding document context (preceding and upcoming text/code blocks). NEVER invent tools, programming languages, commands, flags, or workflow steps that are not present in the source or surrounding blocks.\n")
 	return b.String()
+}
+
+func isShortLeadIn(idea string, upcoming []string) bool {
+	trimmed := strings.TrimSpace(idea)
+	if trimmed == "" || strings.Contains(trimmed, "\n") {
+		return false
+	}
+	if len(strings.Fields(trimmed)) > 18 {
+		return false
+	}
+	if strings.HasSuffix(trimmed, ":") {
+		return true
+	}
+	if len(upcoming) > 0 {
+		next := strings.TrimSpace(upcoming[0])
+		if strings.HasPrefix(next, "```") || strings.HasPrefix(next, "- ") || strings.HasPrefix(next, "* ") || strings.HasPrefix(next, "|") {
+			return true
+		}
+	}
+	return false
 }
 
 func buildWriterUserPrompt(req ProposeRequest, docType string, count int) string {
@@ -514,7 +535,7 @@ func buildWriterUserPrompt(req ProposeRequest, docType string, count int) string
 			start = len(req.PriorAccepted) - 4
 		}
 		for _, prev := range req.PriorAccepted[start:] {
-			b.WriteString("> " + prev + "\n")
+			b.WriteString("> " + truncateForPrompt(prev, 800) + "\n")
 		}
 		b.WriteString("\n")
 	}
@@ -522,6 +543,25 @@ func buildWriterUserPrompt(req ProposeRequest, docType string, count int) string
 	b.WriteString("Current idea / rough draft to write in this voice:\n")
 	b.WriteString(req.Idea)
 	b.WriteString("\n")
+
+	if len(req.UpcomingContext) > 0 {
+		b.WriteString("\nUpcoming document context immediately after this unit (READ-ONLY grounding context — do NOT rewrite or repeat it; use it to stay accurate about commands, tools, languages, and flow):\n")
+		limit := len(req.UpcomingContext)
+		if limit > 3 {
+			limit = 3
+		}
+		for _, next := range req.UpcomingContext[:limit] {
+			next = strings.TrimSpace(next)
+			if next == "" {
+				continue
+			}
+			b.WriteString("> " + truncateForPrompt(next, 800) + "\n")
+		}
+	}
+
+	if isShortLeadIn(req.Idea, req.UpcomingContext) {
+		b.WriteString("\nStructural note: The source is a short lead-in introducing the block immediately below. Keep each option brief (one short line or sentence, roughly matching the source length) and accurate to the upcoming block; do not expand it into a multi-sentence paragraph or repeat commands already shown below.\n")
+	}
 
 	if strings.TrimSpace(req.ExtraGuidance) != "" {
 		b.WriteString("\nExtra guidance: " + strings.TrimSpace(req.ExtraGuidance) + "\n")
@@ -674,7 +714,7 @@ func buildDecisionQuestions(profile voice.Profile, docType string, rules []voice
 		qs = append(qs, copilot.DecisionQuestion{
 			Type:         "predicate",
 			Name:         "follows_learned_rules",
-			Instructions: "Does this text obey ALL of the writer's learned preferences and explicit feedback below?\n" + strings.Join(ruleLines, "\n"),
+			Instructions: "Does this text follow all applicable learned preferences and explicit feedback below? (Treat conditional rules as satisfied when they do not apply to this passage.)\n" + strings.Join(ruleLines, "\n"),
 		})
 	}
 	return qs

@@ -359,3 +359,67 @@ func TestMCPInitializeInstructionsAndStandaloneChoiceFeedback(t *testing.T) {
 	}
 }
 
+func TestMCPSessionPassesUpcomingCodeBlockContext(t *testing.T) {
+	prof, err := voice.InitVoiceDir(filepath.Join(t.TempDir(), "v"), "mcptest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := voice.OpenStoreAt(t.TempDir(), prof.ID, prof.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedPrompt string
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []copilot.ModelInfo{
+					{ID: "claude-sonnet-5.5", SupportedEndpoints: []string{"/chat/completions"}, ModelPickerEnabled: true},
+					{ID: "gpt-6-luna-decisions", SupportedEndpoints: []string{"/v1/decisions"}},
+				},
+			})
+		case "/chat/completions":
+			var req struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			for _, m := range req.Messages {
+				if m.Role == "user" {
+					capturedPrompt = m.Content
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": `{"options":[{"angle":"direct","text":"Or install from source with Go:"}]}`}}},
+			})
+		case "/v1/decisions":
+			_ = json.NewEncoder(w).Encode(copilot.DecisionResponse{
+				Model:   "gpt-6-luna",
+				Answers: []copilot.DecisionAnswer{{Type: "score", Name: "human_naturalness", Score: 0.9}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(httpSrv.Close)
+
+	client := &copilot.Client{Provider: stubProvider{url: httpSrv.URL}, HTTPClient: httpSrv.Client()}
+	srv := NewServer(engine.New(client, prof, store, ""), "test")
+
+	var in bytes.Buffer
+	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"## Install\n\nOr build from source:\n\n` + "```bash\\ngo install github.com/ekroon/voicetune@latest\\n```" + `","unit":"paragraph","options_count":1}}}` + "\n")
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(capturedPrompt, "go install github.com/ekroon/voicetune@latest") {
+		t.Fatalf("expected MCP session writer prompt to include upcoming code block, got:\n%s", capturedPrompt)
+	}
+	if !strings.Contains(capturedPrompt, "short lead-in") {
+		t.Fatalf("expected MCP session writer prompt to include short lead-in note, got:\n%s", capturedPrompt)
+	}
+}
+
