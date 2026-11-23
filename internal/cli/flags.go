@@ -77,7 +77,7 @@ func extractGlobalFlags(args []string) (forwarded []string, rest []string) {
 }
 
 var knownCommands = []string{
-	"draft", "feedback", "rules", "score", "sync", "stats", "doctor", "init", "mcp", "help", "version",
+	"draft", "feedback", "rules", "score", "sync", "stats", "doctor", "upgrade", "update", "init", "mcp", "help", "version",
 }
 
 // closestCommand returns a known subcommand if token looks like a likely typo (edit distance <= 2).

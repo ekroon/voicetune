@@ -49,7 +49,9 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 	case "stats":
 		err = runStats(rest, stdout, stderr)
 	case "doctor":
-		err = runDoctor(rest, stdout, stderr)
+		err = runDoctor(rest, version, stdout, stderr)
+	case "upgrade", "update":
+		err = runUpgrade(rest, version, stdout, stderr)
 	case "init":
 		err = runInit(rest, stdout, stderr)
 	case "mcp":
@@ -85,7 +87,8 @@ Usage:
   voicetune score [flags] [text...]    Score text against your voice profile + learned rules
   voicetune sync [flags]               Preview or apply learned rules back into your voice skill/agent
   voicetune stats [--json]             Show convergence metrics (first-try accept rate, rounds/unit)
-  voicetune doctor [--json]            Check Copilot API auth, Decisions API, and detected voice profile
+  voicetune doctor [--json]            Check Copilot API auth, Decisions API, version, and detected voice profile
+  voicetune upgrade [--check] [--force] Download and install the latest verified GitHub Release
   voicetune init [dir]                 Create a starter generic voice profile directory
   voicetune mcp [--voice dir]          Run the MCP server over stdio
 
@@ -136,5 +139,13 @@ func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Wr
 		return err
 	}
 	srv := mcp.NewServer(eng, version)
+	reexecArgs := []string{"mcp"}
+	if voiceDir != "" {
+		reexecArgs = append(reexecArgs, "--voice", voiceDir)
+	}
+	if model != "" {
+		reexecArgs = append(reexecArgs, "--model", model)
+	}
+	srv.ReexecArgs = reexecArgs
 	return srv.Serve(context.Background(), stdin, stdout)
 }

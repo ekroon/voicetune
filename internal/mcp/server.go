@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ekroon/voicetune/internal/engine"
+	"github.com/ekroon/voicetune/internal/selfupdate"
 	"github.com/ekroon/voicetune/internal/voice"
 )
 
@@ -73,19 +76,42 @@ const (
 	maxSessions     = 64
 	maxSyncPlans    = 16
 	maxPendingEdits = 32
+	handoffEnvVar   = "VOICETUNE_MCP_HANDOFF"
 )
+
+type reexecPlan struct {
+	BinaryPath string
+	Args       []string
+}
+
+type handoffState struct {
+	Framed       bool                       `json:"framed"`
+	Sessions     map[string]*draftSession   `json:"sessions,omitempty"`
+	SessionOrder []string                   `json:"session_order,omitempty"`
+	SyncPlans    map[string]engine.SyncPlan `json:"sync_plans,omitempty"`
+	SyncOrder    []string                   `json:"sync_order,omitempty"`
+	PendingEdits map[string]pendingEdit     `json:"pending_edits,omitempty"`
+	PendingOrder []string                   `json:"pending_order,omitempty"`
+}
 
 // Server implements an MCP JSON-RPC 2.0 server over stdio exposing voicetune tools and resources.
 type Server struct {
-	Engine       *engine.Engine
-	Version      string
-	mu           sync.Mutex
-	sessions     map[string]*draftSession
-	sessionOrder []string
-	syncPlans    map[string]engine.SyncPlan
-	syncOrder    []string
-	pendingEdits map[string]pendingEdit
-	pendingOrder []string
+	Engine          *engine.Engine
+	Version         string
+	BinaryID        selfupdate.BinaryIdentity
+	ReexecArgs      []string
+	canReexecFn     func() bool
+	reexecFn        func(binaryPath string, args []string, extraEnv []string) error
+	latestReleaseFn func(ctx context.Context, repo string) (selfupdate.ReleaseInfo, error)
+	upgradeFn       func(ctx context.Context, opts selfupdate.UpgradeOptions) (selfupdate.UpgradeResult, error)
+	mu              sync.Mutex
+	sessions        map[string]*draftSession
+	sessionOrder    []string
+	syncPlans       map[string]engine.SyncPlan
+	syncOrder       []string
+	pendingEdits    map[string]pendingEdit
+	pendingOrder    []string
+	pendingReexec   *reexecPlan
 }
 
 // NewServer creates a new stdio MCP server backed by eng.
@@ -94,11 +120,17 @@ func NewServer(eng *engine.Engine, version string) *Server {
 		version = "0.1.0"
 	}
 	return &Server{
-		Engine:       eng,
-		Version:      version,
-		sessions:     make(map[string]*draftSession),
-		syncPlans:    make(map[string]engine.SyncPlan),
-		pendingEdits: make(map[string]pendingEdit),
+		Engine:          eng,
+		Version:         version,
+		BinaryID:        selfupdate.CaptureBinaryIdentity(version),
+		ReexecArgs:      []string{"mcp"},
+		canReexecFn:     selfupdate.CanReexec,
+		reexecFn:        selfupdate.Reexec,
+		latestReleaseFn: selfupdate.LatestRelease,
+		upgradeFn:       selfupdate.Upgrade,
+		sessions:        make(map[string]*draftSession),
+		syncPlans:       make(map[string]engine.SyncPlan),
+		pendingEdits:    make(map[string]pendingEdit),
 	}
 }
 
@@ -107,6 +139,16 @@ func NewServer(eng *engine.Engine, version string) *Server {
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	reader := bufio.NewReader(in)
 	var writeMu sync.Mutex
+
+	if handoffPath := strings.TrimSpace(os.Getenv(handoffEnvVar)); handoffPath != "" {
+		_ = os.Unsetenv(handoffEnvVar)
+		if framed, restored := s.restoreHandoff(handoffPath); restored {
+			_ = writeMessage(out, &writeMu, framed, map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/tools/list_changed",
+			})
+		}
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -133,11 +175,21 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		}
 
 		resp, hasResp := s.handleRequest(ctx, req)
-		if !hasResp {
-			continue
+		if hasResp {
+			if err := writeMessage(out, &writeMu, framed, resp); err != nil {
+				return err
+			}
 		}
-		if err := writeMessage(out, &writeMu, framed, resp); err != nil {
-			return err
+
+		if plan := s.takePendingReexec(); plan != nil {
+			var extraEnv []string
+			if handoffPath, err := s.writeHandoff(framed); err == nil && handoffPath != "" {
+				extraEnv = append(extraEnv, handoffEnvVar+"="+handoffPath)
+			}
+			if err := s.reexecFn(plan.BinaryPath, plan.Args, extraEnv); err != nil {
+				return fmt.Errorf("in-process reload failed: %w", err)
+			}
+			return nil
 		}
 	}
 }
@@ -168,7 +220,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) (rpcResponse
 		return reply(map[string]any{
 			"protocolVersion": clientVer,
 			"capabilities": map[string]any{
-				"tools":     map[string]any{},
+				"tools":     map[string]any{"listChanged": true},
 				"resources": map[string]any{},
 			},
 			"serverInfo": map[string]any{
@@ -289,6 +341,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		return s.toolRules(ctx, rawArgs)
 	case "voice_sync_skill":
 		return s.toolSyncSkill(ctx, rawArgs)
+	case "voice_reload":
+		return s.toolReload(ctx, rawArgs)
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
@@ -296,7 +350,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 
 func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
-		CheckAPI *bool `json:"check_api"`
+		CheckAPI    *bool `json:"check_api"`
+		CheckUpdate *bool `json:"check_update"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, err
@@ -305,16 +360,39 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) (any, 
 	if args.CheckAPI != nil {
 		checkAPI = *args.CheckAPI
 	}
+	checkUpdate := checkAPI
+	if args.CheckUpdate != nil {
+		checkUpdate = *args.CheckUpdate
+	}
 
 	eng := s.Engine
+	binStatus := selfupdate.InspectBinary(s.BinaryID)
 	out := map[string]any{
-		"voice_name":    eng.Profile.Name,
-		"voice_root":    eng.Profile.RootDir,
-		"profile_path":  eng.Profile.ProfilePath,
-		"skill_path":    eng.Profile.SkillPath,
-		"agent_path":    eng.Profile.AgentPath,
-		"samples_count": len(eng.Profile.Samples),
-		"stats":         eng.Store.Stats(),
+		"running_version": binStatus.RunningVersion,
+		"binary_path":     binStatus.BinaryPath,
+		"binary_version":  binStatus.BinaryVersion,
+		"binary_changed":  binStatus.BinaryChanged,
+		"restart_needed":  binStatus.RestartNeeded,
+		"can_hot_reload":  selfupdate.CanReexec(),
+		"voice_name":      eng.Profile.Name,
+		"voice_root":      eng.Profile.RootDir,
+		"profile_path":    eng.Profile.ProfilePath,
+		"skill_path":      eng.Profile.SkillPath,
+		"agent_path":      eng.Profile.AgentPath,
+		"samples_count":   len(eng.Profile.Samples),
+		"stats":           eng.Store.Stats(),
+	}
+	if checkUpdate {
+		relCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rel, err := s.latestReleaseFn(relCtx, selfupdate.RepoName())
+		cancel()
+		if err == nil {
+			out["latest_release"] = rel.TagName
+			out["release_url"] = rel.HTMLURL
+			out["update_available"] = selfupdate.CompareVersions(binStatus.RunningVersion, rel.TagName) < 0
+		} else {
+			out["update_check_error"] = err.Error()
+		}
 	}
 	if checkAPI {
 		if creds, err := eng.Client.Credentials(ctx); err == nil {
@@ -329,6 +407,87 @@ func (s *Server) toolStatus(ctx context.Context, rawArgs json.RawMessage) (any, 
 			out["copilot_auth"] = map[string]any{"ok": false, "error": err.Error()}
 		}
 	}
+	return out, nil
+}
+
+func (s *Server) toolReload(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Upgrade bool `json:"upgrade"`
+		Force   bool `json:"force"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+
+	binStatus := selfupdate.InspectBinary(s.BinaryID)
+	targetPath := binStatus.BinaryPath
+	if targetPath == "" {
+		return nil, errors.New("cannot determine voicetune executable path for reload")
+	}
+
+	out := map[string]any{
+		"previous_version": s.Version,
+		"binary_path":      targetPath,
+		"upgraded":         false,
+		"reloaded":         false,
+	}
+
+	if args.Upgrade {
+		curVer := binStatus.BinaryVersion
+		if curVer == "" {
+			curVer = s.Version
+		}
+		upRes, err := s.upgradeFn(ctx, selfupdate.UpgradeOptions{
+			Repo:           selfupdate.RepoName(),
+			CurrentVersion: curVer,
+			TargetPath:     targetPath,
+			Force:          args.Force,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("upgrade failed: %w", err)
+		}
+		out["upgraded"] = upRes.Upgraded
+		out["latest_release"] = upRes.LatestVersion
+		if upRes.ReleaseURL != "" {
+			out["release_url"] = upRes.ReleaseURL
+		}
+		binStatus = selfupdate.InspectBinary(s.BinaryID)
+	}
+
+	targetVersion := binStatus.BinaryVersion
+	if targetVersion == "" {
+		targetVersion = s.Version
+	}
+	out["target_version"] = targetVersion
+	out["binary_changed"] = binStatus.BinaryChanged
+
+	upgraded, _ := out["upgraded"].(bool)
+	if !upgraded && !binStatus.BinaryChanged && !args.Force {
+		out["message"] = fmt.Sprintf("Already running %s (binary on disk matches running process). Pass force=true to reload anyway.", s.Version)
+		return out, nil
+	}
+
+	if s.canReexecFn == nil || !s.canReexecFn() {
+		out["restart_needed"] = true
+		out["message"] = fmt.Sprintf("Binary on disk is %s, but in-process reload is not supported on this OS; restart the MCP server to pick it up.", targetVersion)
+		return out, nil
+	}
+
+	s.mu.Lock()
+	preservedSessions := len(s.sessions)
+	reexecArgs := append([]string(nil), s.ReexecArgs...)
+	if len(reexecArgs) == 0 {
+		reexecArgs = []string{"mcp"}
+	}
+	s.pendingReexec = &reexecPlan{
+		BinaryPath: targetPath,
+		Args:       reexecArgs,
+	}
+	s.mu.Unlock()
+
+	out["reloaded"] = true
+	out["preserved_sessions"] = preservedSessions
+	out["message"] = fmt.Sprintf("Hot-swapping MCP process in-place (%s -> %s, preserving %d active session(s)).", s.Version, targetVersion, preservedSessions)
 	return out, nil
 }
 
@@ -1169,6 +1328,85 @@ func (s *Server) popPendingEdit(id string) (pendingEdit, bool) {
 	return pe, ok
 }
 
+func (s *Server) takePendingReexec() *reexecPlan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	plan := s.pendingReexec
+	s.pendingReexec = nil
+	return plan
+}
+
+func (s *Server) writeHandoff(framed bool) (string, error) {
+	s.mu.Lock()
+	st := handoffState{
+		Framed:       framed,
+		Sessions:     s.sessions,
+		SessionOrder: s.sessionOrder,
+		SyncPlans:    s.syncPlans,
+		SyncOrder:    s.syncOrder,
+		PendingEdits: s.pendingEdits,
+		PendingOrder: s.pendingOrder,
+	}
+	raw, err := json.Marshal(st)
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", "voicetune-mcp-handoff-*.json")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+func (s *Server) restoreHandoff(path string) (bool, bool) {
+	defer func() { _ = os.Remove(path) }()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	var st handoffState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st.Sessions != nil {
+		s.sessions = st.Sessions
+	}
+	if st.SessionOrder != nil {
+		s.sessionOrder = st.SessionOrder
+	}
+	if st.SyncPlans != nil {
+		s.syncPlans = st.SyncPlans
+	}
+	if st.SyncOrder != nil {
+		s.syncOrder = st.SyncOrder
+	}
+	if st.PendingEdits != nil {
+		s.pendingEdits = st.PendingEdits
+	}
+	if st.PendingOrder != nil {
+		s.pendingOrder = st.PendingOrder
+	}
+	return st.Framed, true
+}
+
 func (ds *draftSession) advance() {
 	ds.CurrentIndex++
 	ds.CurrentRounds = 0
@@ -1317,6 +1555,10 @@ func summarizeToolResult(name string, result any) string {
 			if learnedLine != "" {
 				return learnedLine
 			}
+		case "voice_reload":
+			if msg, _ := m["message"].(string); msg != "" {
+				return msg
+			}
 		case "voice_sync_skill":
 			if applied, _ := m["applied"].(bool); applied {
 				if files, ok := m["written_files"].([]string); ok {
@@ -1372,7 +1614,7 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "voice_status",
-			"description": "Inspect the active voice profile, skill/agent paths, Copilot API & Decisions API availability, and learning convergence stats.",
+			"description": "Inspect the running version, whether the binary on disk changed or a newer GitHub Release is available, active voice profile, skill/agent paths, Copilot API & Decisions API availability, and learning convergence stats.",
 			"annotations": map[string]any{
 				"readOnlyHint":    true,
 				"destructiveHint": false,
@@ -1382,7 +1624,8 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"check_api": map[string]any{"type": "boolean", "default": true, "description": "Check live Copilot API auth and models (set false for instant local-only status)"},
+					"check_api":    map[string]any{"type": "boolean", "default": true, "description": "Check live Copilot API auth and models (set false for instant local-only status)"},
+					"check_update": map[string]any{"type": "boolean", "description": "Check GitHub Releases for a newer version (defaults to same value as check_api)"},
 				},
 			},
 		},
@@ -1514,6 +1757,23 @@ func toolDefinitions() []map[string]any {
 					"include_agent":  map[string]any{"type": "boolean", "default": true},
 					"sample_name":    map[string]any{"type": "string", "description": "Optional filename slug for saving a new writing sample"},
 					"sample_content": map[string]any{"type": "string", "description": "Optional accepted text to save under writing-samples/"},
+				},
+			},
+		},
+		{
+			"name":        "voice_reload",
+			"description": "Hot-swap the running voicetune MCP server process in-place (via execve) to pick up a newly installed binary on disk while keeping active drafting sessions alive. Set upgrade=true to download and verify the latest GitHub Release first.",
+			"annotations": map[string]any{
+				"readOnlyHint":    false,
+				"destructiveHint": false,
+				"idempotentHint":  false,
+				"openWorldHint":   true,
+			},
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"upgrade": map[string]any{"type": "boolean", "default": false, "description": "Download and install the latest GitHub Release binary before reloading"},
+					"force":   map[string]any{"type": "boolean", "default": false, "description": "Reload in-place even if the binary on disk matches the running process"},
 				},
 			},
 		},

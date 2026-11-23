@@ -10,8 +10,10 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ekroon/voicetune/internal/engine"
+	"github.com/ekroon/voicetune/internal/selfupdate"
 	"github.com/ekroon/voicetune/internal/voice"
 )
 
@@ -453,14 +455,14 @@ func runStats(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func runDoctor(args []string, stdout, stderr io.Writer) error {
+func runDoctor(args []string, version string, stdout, stderr io.Writer) error {
 	var voiceDir, model string
 	var asJSON bool
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: voicetune doctor [flags]")
-		fmt.Fprintln(stderr, "\nCheck Copilot API authentication, available models, Decisions API, and detected voice profile.")
+		fmt.Fprintln(stderr, "\nCheck Copilot API authentication, available models, Decisions API, version, and detected voice profile.")
 		fs.PrintDefaults()
 	}
 	fs.StringVar(&voiceDir, "voice", "", "path to voice directory")
@@ -480,14 +482,23 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	ctx := context.Background()
 
 	report := map[string]any{
-		"voice_name":     eng.Profile.Name,
-		"voice_root":     eng.Profile.RootDir,
-		"profile_path":   eng.Profile.ProfilePath,
-		"skill_path":     eng.Profile.SkillPath,
-		"agent_path":     eng.Profile.AgentPath,
-		"samples_count":  len(eng.Profile.Samples),
-		"store_path":     eng.Store.Path(),
-		"learned_rules":  len(eng.Store.Snapshot().Rules),
+		"version":       version,
+		"voice_name":    eng.Profile.Name,
+		"voice_root":    eng.Profile.RootDir,
+		"profile_path":  eng.Profile.ProfilePath,
+		"skill_path":    eng.Profile.SkillPath,
+		"agent_path":    eng.Profile.AgentPath,
+		"samples_count": len(eng.Profile.Samples),
+		"store_path":    eng.Store.Path(),
+		"learned_rules": len(eng.Store.Snapshot().Rules),
+	}
+
+	relCtx, cancelRel := context.WithTimeout(ctx, 4*time.Second)
+	rel, relErr := selfupdate.LatestRelease(relCtx, selfupdate.RepoName())
+	cancelRel()
+	if relErr == nil {
+		report["latest_release"] = rel.TagName
+		report["update_available"] = selfupdate.CompareVersions(version, rel.TagName) < 0
 	}
 
 	creds, authErr := eng.Client.Credentials(ctx)
@@ -518,6 +529,15 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 		return enc.Encode(report)
 	}
 
+	versionLine := version
+	if relErr == nil {
+		if selfupdate.CompareVersions(version, rel.TagName) < 0 {
+			versionLine = fmt.Sprintf("%s (update available: %s — run `voicetune upgrade`)", version, rel.TagName)
+		} else {
+			versionLine = fmt.Sprintf("%s (latest)", version)
+		}
+	}
+	fmt.Fprintf(stdout, "Version:        %s\n", versionLine)
 	fmt.Fprintf(stdout, "Voice:          %s (%s)\n", eng.Profile.Name, eng.Profile.RootDir)
 	fmt.Fprintf(stdout, "Profile file:   %s\n", emptyDash(eng.Profile.ProfilePath))
 	fmt.Fprintf(stdout, "Skill file:     %s\n", emptyDash(eng.Profile.SkillPath))
@@ -533,6 +553,76 @@ func runDoctor(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "Fast model:     %v\n", report["fast_model"])
 	fmt.Fprintf(stdout, "Decisions API:  %s\n", emptyNone(fmt.Sprintf("%v", report["decisions_model"])))
 	fmt.Fprintf(stdout, "Embeddings API: %s\n", emptyNone(fmt.Sprintf("%v", report["embedding_model"])))
+	return nil
+}
+
+func runUpgrade(args []string, version string, stdout, stderr io.Writer) error {
+	var checkOnly, force, asJSON bool
+	var targetVersion string
+	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: voicetune upgrade [--check] [--force] [--version vX.Y.Z] [--json]")
+		fmt.Fprintln(stderr, "\nCheck for or install the latest verified GitHub Release binary.")
+		fs.PrintDefaults()
+	}
+	fs.BoolVar(&checkOnly, "check", false, "only check if a newer release is available without installing")
+	fs.BoolVar(&force, "force", false, "reinstall even if already on the latest version")
+	fs.StringVar(&targetVersion, "version", "", "install a specific release tag (default: latest)")
+	fs.BoolVar(&asJSON, "json", false, "output JSON")
+	if err := parseInterleaved(fs, args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	ctx := context.Background()
+	repo := selfupdate.RepoName()
+	if checkOnly {
+		rel, err := selfupdate.LatestRelease(ctx, repo)
+		if err != nil {
+			return err
+		}
+		updateAvail := selfupdate.CompareVersions(version, rel.TagName) < 0
+		if asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{
+				"repo":             repo,
+				"current_version":  version,
+				"latest_version":   rel.TagName,
+				"update_available": updateAvail,
+				"release_url":      rel.HTMLURL,
+			})
+		}
+		if updateAvail {
+			fmt.Fprintf(stdout, "Update available: %s -> %s (%s)\n", version, rel.TagName, rel.HTMLURL)
+		} else {
+			fmt.Fprintf(stdout, "Already on latest version (%s).\n", version)
+		}
+		return nil
+	}
+
+	res, err := selfupdate.Upgrade(ctx, selfupdate.UpgradeOptions{
+		Repo:           repo,
+		CurrentVersion: version,
+		TargetVersion:  targetVersion,
+		Force:          force,
+	})
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	if res.AlreadyUpToDate {
+		fmt.Fprintf(stdout, "Already up to date (%s).\n", res.LatestVersion)
+		return nil
+	}
+	fmt.Fprintf(stdout, "Upgraded voicetune: %s -> %s (%s)\n", res.PreviousVersion, res.LatestVersion, res.TargetPath)
 	return nil
 }
 

@@ -71,6 +71,17 @@ func TestSubcommandTypoGuard(t *testing.T) {
 	}
 }
 
+func TestUpgradeHelpCLI(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	code := Run([]string{"upgrade", "--help"}, "v0.1.3", strings.NewReader(""), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("upgrade --help exit %d, stderr: %s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "voicetune upgrade") {
+		t.Fatalf("unexpected upgrade help: %q", errBuf.String())
+	}
+}
+
 func TestParseEditCommand(t *testing.T) {
 	cases := []struct {
 		in         string

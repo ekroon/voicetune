@@ -1,18 +1,23 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ekroon/voicetune/internal/copilot"
 	"github.com/ekroon/voicetune/internal/engine"
+	"github.com/ekroon/voicetune/internal/selfupdate"
 	"github.com/ekroon/voicetune/internal/voice"
 )
 
@@ -420,6 +425,229 @@ func TestMCPSessionPassesUpcomingCodeBlockContext(t *testing.T) {
 	}
 	if !strings.Contains(capturedPrompt, "short lead-in") {
 		t.Fatalf("expected MCP session writer prompt to include short lead-in note, got:\n%s", capturedPrompt)
+	}
+}
+
+func TestMCPStatusVersionAndUpdateCheck(t *testing.T) {
+	srv := newTestMCPServer(t)
+	srv.Version = "v0.1.2"
+	binPath := filepath.Join(t.TempDir(), "fake-voicetune")
+	if err := os.WriteFile(binPath, []byte("v0.1.2-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.BinaryID = selfupdate.BinaryIdentity{
+		Path:           binPath,
+		SHA256:         "different-hash-from-disk",
+		RunningVersion: "v0.1.2",
+	}
+	srv.latestReleaseFn = func(context.Context, string) (selfupdate.ReleaseInfo, error) {
+		return selfupdate.ReleaseInfo{
+			TagName: "v0.1.3",
+			HTMLURL: "https://github.com/ekroon/voicetune/releases/tag/v0.1.3",
+		}, nil
+	}
+
+	var in bytes.Buffer
+	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_status","arguments":{"check_api":false,"check_update":true}}}` + "\n")
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatal(err)
+	}
+
+	var resp struct {
+		Result struct {
+			StructuredContent struct {
+				RunningVersion  string `json:"running_version"`
+				BinaryChanged   bool   `json:"binary_changed"`
+				RestartNeeded   bool   `json:"restart_needed"`
+				LatestRelease   string `json:"latest_release"`
+				UpdateAvailable bool   `json:"update_available"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, out.String())
+	}
+	sc := resp.Result.StructuredContent
+	if sc.RunningVersion != "v0.1.2" || !sc.BinaryChanged || !sc.RestartNeeded || sc.LatestRelease != "v0.1.3" || !sc.UpdateAvailable {
+		t.Fatalf("unexpected voice_status version fields: %+v", sc)
+	}
+}
+
+func TestMCPReloadHandoffPreservesSession(t *testing.T) {
+	srv := newTestMCPServer(t)
+	srv.Version = "v0.1.2"
+	binPath := filepath.Join(t.TempDir(), "fake-voicetune")
+	if err := os.WriteFile(binPath, []byte("new-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.BinaryID = selfupdate.BinaryIdentity{
+		Path:           binPath,
+		SHA256:         "old-hash",
+		RunningVersion: "v0.1.2",
+	}
+
+	var capturedHandoff string
+	var capturedPath string
+	var capturedArgs []string
+	srv.canReexecFn = func() bool { return true }
+	srv.reexecFn = func(p string, args []string, extraEnv []string) error {
+		capturedPath = p
+		capturedArgs = args
+		for _, kv := range extraEnv {
+			if strings.HasPrefix(kv, handoffEnvVar+"=") {
+				capturedHandoff = strings.TrimPrefix(kv, handoffEnvVar+"=")
+			}
+		}
+		return nil
+	}
+
+	var in bytes.Buffer
+	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"First paragraph.\n\nSecond paragraph.","unit":"paragraph","options_count":2}}}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_reload","arguments":{}}}` + "\n")
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses before reexec, got %d: %s", len(lines), out.String())
+	}
+	var startResp struct {
+		Result struct {
+			StructuredContent struct {
+				SessionID string `json:"session_id"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &startResp); err != nil {
+		t.Fatal(err)
+	}
+	sid := startResp.Result.StructuredContent.SessionID
+	if capturedPath != binPath || len(capturedArgs) == 0 || capturedHandoff == "" {
+		t.Fatalf("expected reexec with handoff file, got path=%q args=%v handoff=%q", capturedPath, capturedArgs, capturedHandoff)
+	}
+
+	// Simulate the newly exec'd process starting with VOICETUNE_MCP_HANDOFF.
+	t.Setenv(handoffEnvVar, capturedHandoff)
+	srv2 := newTestMCPServer(t)
+	srv2.Version = "v0.1.3"
+	var in2 bytes.Buffer
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"status"}}}`+"\n", sid)
+	var out2 bytes.Buffer
+	if err := srv2.Serve(context.Background(), &in2, &out2); err != nil {
+		t.Fatal(err)
+	}
+	lines2 := strings.Split(strings.TrimSpace(out2.String()), "\n")
+	if len(lines2) != 2 {
+		t.Fatalf("expected tools/list_changed notification + status response, got %d:\n%s", len(lines2), out2.String())
+	}
+	if !strings.Contains(lines2[0], "notifications/tools/list_changed") {
+		t.Fatalf("expected notifications/tools/list_changed, got: %s", lines2[0])
+	}
+	if !strings.Contains(lines2[1], sid) {
+		t.Fatalf("expected restored session %s in response, got: %s", sid, lines2[1])
+	}
+	if _, err := os.Stat(capturedHandoff); !os.IsNotExist(err) {
+		t.Fatalf("expected handoff file to be removed after restore")
+	}
+}
+
+func TestMCPRealSubprocessHotSwap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("execve hot-swap is Unix-only")
+	}
+	tmp := t.TempDir()
+	voiceDir := filepath.Join(tmp, "voice")
+	if _, err := voice.InitVoiceDir(voiceDir, "hotswap"); err != nil {
+		t.Fatal(err)
+	}
+
+	binLive := filepath.Join(tmp, "voicetune")
+	binV2 := filepath.Join(tmp, "voicetune-v2")
+	repoRoot := filepath.Join("..", "..")
+
+	build := func(outPath, ver string) {
+		cmd := exec.Command("go", "build", "-ldflags", "-X main.version="+ver, "-o", outPath, ".")
+		cmd.Dir = repoRoot
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build %s failed: %v\n%s", ver, err, string(out))
+		}
+	}
+	build(binLive, "v0.1.0")
+	build(binV2, "v0.2.0")
+
+	cmd := exec.Command(binLive, "mcp", "--voice", voiceDir)
+	cmd.Env = append(os.Environ(), "VOICETUNE_CONFIG_DIR="+filepath.Join(tmp, "cfg"))
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	origPID := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	})
+
+	rd := bufio.NewReader(stdout)
+	send := func(msg string) string {
+		t.Helper()
+		if _, err := stdin.Write([]byte(msg + "\n")); err != nil {
+			t.Fatalf("write stdin: %v (stderr: %s)", err, stderr.String())
+		}
+		line, err := rd.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read stdout: %v (stderr: %s)", err, stderr.String())
+		}
+		return strings.TrimSpace(line)
+	}
+
+	// 1. Confirm running v0.1.0.
+	resp1 := send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_status","arguments":{"check_api":false,"check_update":false}}}`)
+	if !strings.Contains(resp1, `"running_version":"v0.1.0"`) || !strings.Contains(resp1, `"binary_changed":false`) {
+		t.Fatalf("unexpected initial status: %s", resp1)
+	}
+
+	// 2. Atomically replace binary on disk with v0.2.0.
+	if err := os.Rename(binV2, binLive); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. voice_status detects binary_changed + binary_version=v0.2.0.
+	resp2 := send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_status","arguments":{"check_api":false,"check_update":false}}}`)
+	if !strings.Contains(resp2, `"binary_changed":true`) || !strings.Contains(resp2, `"binary_version":"v0.2.0"`) {
+		t.Fatalf("expected binary_changed=true and v0.2.0, got: %s", resp2)
+	}
+
+	// 4. voice_reload swaps process in-place and emits notifications/tools/list_changed.
+	resp3 := send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_reload","arguments":{}}}`)
+	if !strings.Contains(resp3, `"reloaded":true`) || !strings.Contains(resp3, `"target_version":"v0.2.0"`) {
+		t.Fatalf("expected reloaded=true to v0.2.0, got: %s", resp3)
+	}
+	notif, err := rd.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read tools/list_changed after execve: %v (stderr: %s)", err, stderr.String())
+	}
+	if !strings.Contains(notif, "notifications/tools/list_changed") {
+		t.Fatalf("expected notifications/tools/list_changed after reload, got: %s", notif)
+	}
+
+	// 5. Same pipe + same PID is now running v0.2.0!
+	resp4 := send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"voice_status","arguments":{"check_api":false,"check_update":false}}}`)
+	if !strings.Contains(resp4, `"running_version":"v0.2.0"`) || !strings.Contains(resp4, `"binary_changed":false`) {
+		t.Fatalf("expected running_version=v0.2.0 after hot-swap, got: %s", resp4)
+	}
+	if cmd.Process.Pid != origPID {
+		t.Fatalf("expected same PID %d after execve, got %d", origPID, cmd.Process.Pid)
 	}
 }
 
