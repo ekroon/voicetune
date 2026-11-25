@@ -80,7 +80,9 @@ func newTestMCPServer(t *testing.T) *Server {
 	t.Cleanup(srv.Close)
 
 	client := &copilot.Client{Provider: stubProvider{url: srv.URL}, HTTPClient: srv.Client()}
-	return NewServer(engine.New(client, prof, store, ""), "test")
+	mcpSrv := NewServer(engine.New(client, prof, store, ""), "test")
+	mcpSrv.StateDir = filepath.Join(t.TempDir(), "mcp-state")
+	return mcpSrv
 }
 
 func TestMCPNewlineSessionWorkflow(t *testing.T) {
@@ -648,6 +650,59 @@ func TestMCPRealSubprocessHotSwap(t *testing.T) {
 	}
 	if cmd.Process.Pid != origPID {
 		t.Fatalf("expected same PID %d after execve, got %d", origPID, cmd.Process.Pid)
+	}
+}
+
+func TestMCPSessionPersistsAcrossRestart(t *testing.T) {
+	sharedStateDir := filepath.Join(t.TempDir(), "mcp-state")
+
+	srv1 := newTestMCPServer(t)
+	srv1.StateDir = sharedStateDir
+
+	var in1 bytes.Buffer
+	in1.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_start_session","arguments":{"text":"First paragraph idea.\n\nSecond paragraph idea.","unit":"paragraph","options_count":2}}}` + "\n")
+	var out1 bytes.Buffer
+	if err := srv1.Serve(context.Background(), &in1, &out1); err != nil {
+		t.Fatal(err)
+	}
+	var startResp struct {
+		Result struct {
+			StructuredContent struct {
+				SessionID string `json:"session_id"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out1.Bytes()), &startResp); err != nil {
+		t.Fatal(err)
+	}
+	sid := startResp.Result.StructuredContent.SessionID
+	if sid == "" {
+		t.Fatalf("expected non-empty session_id")
+	}
+
+	// Accept unit 1 on srv1 so progress advances to unit 2.
+	var in1b bytes.Buffer
+	fmt.Fprintf(&in1b, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"accept","selected_option":1}}}`+"\n", sid)
+	var out1b bytes.Buffer
+	if err := srv1.Serve(context.Background(), &in1b, &out1b); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out1b.String(), `"unit_index":2`) {
+		t.Fatalf("expected unit_index 2 after accept, got: %s", out1b.String())
+	}
+
+	// Create a brand new Server instance (simulating MCP subprocess recycle/restart with NO handoff).
+	srv2 := newTestMCPServer(t)
+	srv2.StateDir = sharedStateDir
+
+	var in2 bytes.Buffer
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_feedback","arguments":{"session_id":%q,"action":"accept","selected_option":1}}}`+"\n", sid)
+	var out2 bytes.Buffer
+	if err := srv2.Serve(context.Background(), &in2, &out2); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out2.String(), `"done":true`) {
+		t.Fatalf("expected restarted server to resume session %s and complete on unit 2, got: %s", sid, out2.String())
 	}
 }
 

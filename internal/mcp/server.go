@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,7 @@ type draftSession struct {
 	FeedbackNotes  []string
 	RejectedDrafts []string
 	CurrentRounds  int
+	UpdatedAt      time.Time
 }
 
 type pendingEdit struct {
@@ -98,6 +100,7 @@ type handoffState struct {
 type Server struct {
 	Engine          *engine.Engine
 	Version         string
+	StateDir        string
 	BinaryID        selfupdate.BinaryIdentity
 	ReexecArgs      []string
 	canReexecFn     func() bool
@@ -122,6 +125,7 @@ func NewServer(eng *engine.Engine, version string) *Server {
 	return &Server{
 		Engine:          eng,
 		Version:         version,
+		StateDir:        filepath.Join(voice.ConfigDir(), "mcp-state"),
 		BinaryID:        selfupdate.CaptureBinaryIdentity(version),
 		ReexecArgs:      []string{"mcp"},
 		canReexecFn:     selfupdate.CanReexec,
@@ -928,6 +932,7 @@ func (s *Server) toolFeedback(ctx context.Context, rawArgs json.RawMessage) (any
 	}
 
 	if sess.CurrentIndex >= len(sess.Units) {
+		s.saveSession(sess)
 		out := map[string]any{
 			"session_id": sess.ID,
 			"done":       true,
@@ -1020,6 +1025,7 @@ func (s *Server) proposeCurrentUnit(ctx context.Context, sess *draftSession, ext
 		sess.CurrentIndex++
 	}
 	if sess.CurrentIndex >= len(sess.Units) {
+		s.saveSession(sess)
 		return map[string]any{
 			"session_id": sess.ID,
 			"done":       true,
@@ -1056,6 +1062,7 @@ func (s *Server) proposeCurrentUnit(ctx context.Context, sess *draftSession, ext
 		return nil, err
 	}
 	sess.LastOptions = res.Options
+	s.saveSession(sess)
 
 	return map[string]any{
 		"session_id":   sess.ID,
@@ -1260,7 +1267,6 @@ func (s *Server) toolSyncSkill(ctx context.Context, rawArgs json.RawMessage) (an
 
 func (s *Server) putSession(sess *draftSession) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if _, exists := s.sessions[sess.ID]; !exists {
 		if len(s.sessionOrder) >= maxSessions {
 			evict := s.sessionOrder[0]
@@ -1270,13 +1276,43 @@ func (s *Server) putSession(sess *draftSession) {
 		s.sessionOrder = append(s.sessionOrder, sess.ID)
 	}
 	s.sessions[sess.ID] = sess
+	s.saveSessionDisk(sess)
+	stateDir := s.StateDir
+	s.mu.Unlock()
+	if stateDir != "" {
+		pruneStateDir(filepath.Join(stateDir, "sessions"))
+		pruneStateDir(filepath.Join(stateDir, "pending_edits"))
+		pruneStateDir(filepath.Join(stateDir, "sync_plans"))
+	}
+}
+
+func (s *Server) saveSession(sess *draftSession) {
+	if sess == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveSessionDisk(sess)
 }
 
 func (s *Server) getSession(id string) (*draftSession, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sess, ok := s.sessions[id]
-	return sess, ok
+	if sess, ok := s.sessions[id]; ok {
+		return sess, true
+	}
+	sess, ok := s.loadSessionDisk(id)
+	if !ok {
+		return nil, false
+	}
+	if len(s.sessionOrder) >= maxSessions {
+		evict := s.sessionOrder[0]
+		s.sessionOrder = s.sessionOrder[1:]
+		delete(s.sessions, evict)
+	}
+	s.sessionOrder = append(s.sessionOrder, sess.ID)
+	s.sessions[sess.ID] = sess
+	return sess, true
 }
 
 func (s *Server) putSyncPlan(plan engine.SyncPlan) string {
@@ -1290,17 +1326,19 @@ func (s *Server) putSyncPlan(plan engine.SyncPlan) string {
 	}
 	s.syncOrder = append(s.syncOrder, id)
 	s.syncPlans[id] = plan
+	s.saveSyncPlanDisk(id, plan)
 	return id
 }
 
 func (s *Server) popSyncPlan(id string) (engine.SyncPlan, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	plan, ok := s.syncPlans[id]
-	if ok {
+	if plan, ok := s.syncPlans[id]; ok {
 		delete(s.syncPlans, id)
+		s.deleteSyncPlanDisk(id)
+		return plan, true
 	}
-	return plan, ok
+	return s.popSyncPlanDisk(id)
 }
 
 func (s *Server) putPendingEdit(pe pendingEdit) string {
@@ -1315,17 +1353,19 @@ func (s *Server) putPendingEdit(pe pendingEdit) string {
 	}
 	s.pendingOrder = append(s.pendingOrder, id)
 	s.pendingEdits[id] = pe
+	s.savePendingEditDisk(pe)
 	return id
 }
 
 func (s *Server) popPendingEdit(id string) (pendingEdit, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pe, ok := s.pendingEdits[id]
-	if ok {
+	if pe, ok := s.pendingEdits[id]; ok {
 		delete(s.pendingEdits, id)
+		s.deletePendingEditDisk(id)
+		return pe, true
 	}
-	return pe, ok
+	return s.popPendingEditDisk(id)
 }
 
 func (s *Server) takePendingReexec() *reexecPlan {
@@ -1388,18 +1428,27 @@ func (s *Server) restoreHandoff(path string) (bool, bool) {
 	defer s.mu.Unlock()
 	if st.Sessions != nil {
 		s.sessions = st.Sessions
+		for _, sess := range s.sessions {
+			s.saveSessionDisk(sess)
+		}
 	}
 	if st.SessionOrder != nil {
 		s.sessionOrder = st.SessionOrder
 	}
 	if st.SyncPlans != nil {
 		s.syncPlans = st.SyncPlans
+		for id, plan := range s.syncPlans {
+			s.saveSyncPlanDisk(id, plan)
+		}
 	}
 	if st.SyncOrder != nil {
 		s.syncOrder = st.SyncOrder
 	}
 	if st.PendingEdits != nil {
 		s.pendingEdits = st.PendingEdits
+		for _, pe := range s.pendingEdits {
+			s.savePendingEditDisk(pe)
+		}
 	}
 	if st.PendingOrder != nil {
 		s.pendingOrder = st.PendingOrder
