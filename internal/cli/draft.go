@@ -44,7 +44,7 @@ func runDraft(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs.StringVar(&cfg.unit, "u", "paragraph", "shorthand for --unit")
 	fs.IntVar(&cfg.options, "options", 3, "number of options to show (1-5)")
 	fs.IntVar(&cfg.options, "n", 3, "shorthand for --options")
-	fs.StringVar(&cfg.docType, "type", "", "document type: general, slack, github-issue, proposal, discussion, status-update, technical")
+	fs.StringVar(&cfg.docType, "type", "", "document type: general, slack, github-issue, proposal, adr, discussion, status-update, technical")
 	fs.StringVar(&cfg.docType, "t", "", "shorthand for --type")
 	fs.StringVar(&cfg.model, "model", "", "Copilot model ID override")
 	fs.StringVar(&cfg.model, "m", "", "shorthand for --model")

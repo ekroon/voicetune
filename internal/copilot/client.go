@@ -357,7 +357,8 @@ func (c *Client) completeChat(ctx context.Context, req CompleteRequest) (string,
 
 	var parsed struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content any `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -367,6 +368,9 @@ func (c *Client) completeChat(ctx context.Context, req CompleteRequest) (string,
 	}
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("copilot /chat/completions returned no choices")
+	}
+	if reason := parsed.Choices[0].FinishReason; reason != "" && reason != "stop" {
+		return "", fmt.Errorf("copilot /chat/completions output incomplete (finish_reason=%s)", reason)
 	}
 	return extractMessageContent(parsed.Choices[0].Message.Content), nil
 }
@@ -411,6 +415,10 @@ func (c *Client) completeResponses(ctx context.Context, req CompleteRequest) (st
 	}
 
 	var parsed struct {
+		Status            string `json:"status"`
+		IncompleteDetails struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
 		OutputText string `json:"output_text"`
 		Output     []struct {
 			Type    string `json:"type"`
@@ -422,6 +430,9 @@ func (c *Client) completeResponses(ctx context.Context, req CompleteRequest) (st
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", fmt.Errorf("decode /responses: %w", err)
+	}
+	if parsed.Status != "" && parsed.Status != "completed" {
+		return "", fmt.Errorf("copilot /responses output incomplete (status=%s, reason=%s)", parsed.Status, parsed.IncompleteDetails.Reason)
 	}
 	if strings.TrimSpace(parsed.OutputText) != "" {
 		return parsed.OutputText, nil

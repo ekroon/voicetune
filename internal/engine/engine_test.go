@@ -21,6 +21,10 @@ func (s stubCreds) Credentials(context.Context) (copilot.Credentials, error) {
 }
 
 func newTestEngine(t *testing.T) (*Engine, string) {
+	return newTestEngineWithWriter(t, nil)
+}
+
+func newTestEngineWithWriter(t *testing.T, writer func(system, prompt string, maxTokens int) string) (*Engine, string) {
 	t.Helper()
 	voiceDir := filepath.Join(t.TempDir(), "voice")
 	prof, err := voice.InitVoiceDir(voiceDir, "demo")
@@ -44,9 +48,21 @@ func newTestEngine(t *testing.T) (*Engine, string) {
 				},
 			})
 		case "/chat/completions":
-			var req map[string]any
+			var req struct {
+				Messages []struct {
+					Content string `json:"content"`
+				} `json:"messages"`
+				MaxTokens int `json:"max_tokens"`
+			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			msgs, _ := json.Marshal(req["messages"])
+			if writer != nil {
+				content := writer(req.Messages[0].Content, req.Messages[1].Content, req.MaxTokens)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": content}}},
+				})
+				return
+			}
+			msgs, _ := json.Marshal(req.Messages)
 			if strings.Contains(string(msgs), "New learnings to integrate") {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"choices": []map[string]any{{
@@ -138,8 +154,23 @@ func TestProposeRanksCleanOptionFirstViaDecisionsAPI(t *testing.T) {
 }
 
 func TestLearnAndSyncPipeline(t *testing.T) {
-	eng, _ := newTestEngine(t)
+	eng, voiceDir := newTestEngine(t)
 	ctx := context.Background()
+	if err := os.WriteFile(filepath.Join(voiceDir, "SKILL.md"), []byte("# Legacy usage instructions\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agentDir := filepath.Join(voiceDir, "agents")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentDir, "legacy.agent.md"), []byte("# Legacy agent instructions\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	profileWithLegacyFiles, err := voice.Load(voiceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Profile = profileWithLegacyFiles
 
 	lr, err := eng.LearnFromFeedback(ctx, "too long for slack, keep it short", "slack", "Some long proposal")
 	if err != nil {
@@ -192,6 +223,9 @@ func TestLearnAndSyncPipeline(t *testing.T) {
 	if len(plan.Changes) != 1 || !strings.Contains(plan.Changes[0].Diff, "+- Keep Slack messages short") {
 		t.Fatalf("unexpected sync plan: %+v", plan)
 	}
+	if plan.Changes[0].Target != "voice-profile" || plan.Changes[0].Path != eng.Profile.ProfilePath {
+		t.Fatalf("sync must update only voice profile data, got %+v", plan.Changes)
+	}
 
 	written, err := ApplySync(plan)
 	if err != nil || len(written) != 1 {
@@ -200,6 +234,118 @@ func TestLearnAndSyncPipeline(t *testing.T) {
 	raw, err := os.ReadFile(eng.Profile.ProfilePath)
 	if err != nil || !strings.Contains(string(raw), "Keep Slack messages short") {
 		t.Fatalf("updated profile missing expected rule: %q (err=%v)", string(raw), err)
+	}
+}
+
+func TestRewriteGuidanceKeepsBackgroundReadOnly(t *testing.T) {
+	guidance := buildRewriteGuidance(RewriteRequest{
+		Purpose:           "explain the decision",
+		Audience:          "engineers",
+		BackgroundContext: "migration background that must not be copied",
+		Preserve:          []string{"keep API v2"},
+		Constraints:       []string{"use two bullets"},
+		Length:            "short",
+		Format:            "bullets",
+	})
+	for _, want := range []string{
+		"Purpose: \"explain the decision\"",
+		"Audience: \"engineers\"",
+		"migration background that must not be copied",
+		"never copy or summarize this block",
+		"\"keep API v2\"",
+		"\"use two bullets\"",
+		"Desired length: \"short\"",
+		"Output format: \"bullets\"",
+	} {
+		if !strings.Contains(guidance, want) {
+			t.Errorf("rewrite guidance missing %q:\n%s", want, guidance)
+		}
+	}
+}
+
+func TestRewriteRequiresSource(t *testing.T) {
+	eng := &Engine{}
+	if _, err := eng.Rewrite(context.Background(), RewriteRequest{}); err == nil {
+		t.Fatal("expected empty rewrite source to be rejected")
+	}
+}
+
+func TestRewriteWholeDocument(t *testing.T) {
+	source := "# Example storage\n\n## Context\n\n" +
+		strings.Repeat("The example app stores local notes and uses an explicit schema. ", 60) +
+		"\n\n## Decision\n\nUse SQLite.\n\n```sql\nCREATE TABLE notes (id INTEGER PRIMARY KEY);\n```\n\n" +
+		"## Consequences\n\nKeep migrations explicit and retain the final section."
+	background := strings.Repeat("Readers already know SQL. ", 100) + "Do not include this background."
+	eng, _ := newTestEngineWithWriter(t, func(system, prompt string, maxTokens int) string {
+		if strings.Contains(system, "output a single concise paragraph") || !strings.Contains(system, "ENTIRE source document") {
+			t.Errorf("whole-document rewrite has incorrect granularity instructions:\n%s", system)
+		}
+		if !strings.Contains(system, "ADRs record durable technical direction") {
+			t.Error("ADR instructions missing")
+		}
+		for _, want := range []string{source, background, "engineers", "record the decision", "Markdown", "no new facts", "SQLite"} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("full rewrite context missing %q", want)
+			}
+		}
+		if !strings.Contains(prompt, "never copy or summarize this block") {
+			t.Error("missing read-only background instructions")
+		}
+		// Two complete long documents with JSON escaping must fit, not just one paragraph.
+		if maxTokens < 2*len(source) || maxTokens > 32768 {
+			t.Errorf("insufficient or excessive output budget: %d", maxTokens)
+		}
+		out, _ := json.Marshal(map[string]any{"options": []rawOption{
+			{Angle: "direct", Text: source},
+			{Angle: "tight", Text: strings.Replace(source, "The example app", "The app", 1)},
+		}})
+		return string(out)
+	})
+	res, err := eng.Rewrite(context.Background(), RewriteRequest{
+		Source: source, DocType: "adr", Purpose: "record the decision", Audience: "engineers",
+		BackgroundContext: background, Preserve: []string{"SQLite"}, Constraints: []string{"no new facts"},
+		Format: "Markdown", OptionsCount: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Options) != 2 {
+		t.Fatalf("got %d options, want 2", len(res.Options))
+	}
+	for _, opt := range res.Options {
+		if !strings.Contains(opt.Text, "## Consequences") || !strings.Contains(opt.Text, "CREATE TABLE notes") ||
+			!strings.Contains(opt.Text, "retain the final section.") || strings.Contains(opt.Text, background) {
+			t.Fatalf("document structure or content lost: %q", opt.Text)
+		}
+	}
+}
+
+func TestRewriteRejectsIncompleteResults(t *testing.T) {
+	for _, output := range []string{
+		`{"options":[{"text":"unfinished`,
+		`{"options":[]}`,
+		`{"options":[{"text":" "}]}`,
+	} {
+		t.Run(output, func(t *testing.T) {
+			eng, _ := newTestEngineWithWriter(t, func(_, _ string, _ int) string { return output })
+			if _, err := eng.Rewrite(context.Background(), RewriteRequest{Source: "Example notes", OptionsCount: 1}); err == nil {
+				t.Fatal("incomplete rewrite must not return a successful draft")
+			}
+		})
+	}
+}
+
+func TestSyncRejectsLegacyCachedPlanBeforeWriting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "voice-profile.md")
+	plan := SyncPlan{Changes: []FileChange{
+		{Target: "voice-profile", Path: path, NewContent: "new profile"},
+		{Target: "skill", Path: filepath.Join(t.TempDir(), "SKILL.md"), NewContent: "old instructions"},
+	}}
+	if written, err := ApplySync(plan); err == nil || len(written) != 0 {
+		t.Fatalf("legacy plan unexpectedly applied: %v, %v", written, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("profile was written before rejecting legacy plan: %v", err)
 	}
 }
 

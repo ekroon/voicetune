@@ -24,18 +24,18 @@ type Sample struct {
 // Profile represents a discovered or initialized writing voice configuration
 // (compatible with Copilot voice plugins like my-voice as well as standalone directories).
 type Profile struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	RootDir         string   `json:"root_dir"`
-	SkillDir        string   `json:"skill_dir,omitempty"`
-	ProfilePath     string   `json:"profile_path,omitempty"`
-	SkillPath       string   `json:"skill_path,omitempty"`
-	AgentPath       string   `json:"agent_path,omitempty"`
-	SamplesDir      string   `json:"samples_dir,omitempty"`
-	ReinstallScript string   `json:"reinstall_script,omitempty"`
-	ProfileText     string   `json:"-"`
-	SkillText       string   `json:"-"`
-	AgentText       string   `json:"-"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	RootDir          string   `json:"root_dir"`
+	SkillDir         string   `json:"skill_dir,omitempty"`
+	ProfilePath      string   `json:"profile_path,omitempty"`
+	SkillPath        string   `json:"skill_path,omitempty"`
+	AgentPath        string   `json:"agent_path,omitempty"`
+	SamplesDir       string   `json:"samples_dir,omitempty"`
+	ReinstallScript  string   `json:"reinstall_script,omitempty"`
+	ProfileText      string   `json:"-"`
+	SkillText        string   `json:"-"`
+	AgentText        string   `json:"-"`
 	Samples          []Sample `json:"-"`
 	BannedWords      []string `json:"banned_words,omitempty"`
 	PreferredPhrases []string `json:"preferred_phrases,omitempty"`
@@ -597,6 +597,7 @@ var KnownDocTypes = []string{
 	"slack",
 	"github-issue",
 	"proposal",
+	"adr",
 	"discussion",
 	"status-update",
 	"technical",
@@ -605,5 +606,5 @@ var KnownDocTypes = []string{
 // IsNonChatDocType reports whether a document type prefers topic-led framing
 // over repetitive first-person openers.
 func IsNonChatDocType(docType string) bool {
-	return slices.Contains([]string{"github-issue", "proposal", "technical"}, strings.ToLower(strings.TrimSpace(docType)))
+	return slices.Contains([]string{"github-issue", "proposal", "adr", "technical"}, strings.ToLower(strings.TrimSpace(docType)))
 }

@@ -22,6 +22,15 @@ func TestInitAndLoadProfile(t *testing.T) {
 	}
 }
 
+func TestDetectDocTypeADR(t *testing.T) {
+	if got := DetectDocType("ADR: use a local SQLite database"); got != "adr" {
+		t.Fatalf("DetectDocType(ADR) = %q, want adr", got)
+	}
+	if !IsNonChatDocType("adr") {
+		t.Fatal("ADR should use non-chat document framing")
+	}
+}
+
 func TestSplitUnitsParagraphAndLinePreservingCode(t *testing.T) {
 	src := "First sentence. Second sentence.\n\n```go\nfmt.Println(\"keep\")\n```\n\nFinal paragraph here."
 

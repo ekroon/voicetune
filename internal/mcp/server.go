@@ -24,12 +24,12 @@ import (
 const (
 	protocolVersion    = "2024-11-05"
 	serverInstructions = "Use voicetune whenever the user asks to write, draft, or rewrite text in their personal voice or style. " +
-		"Start multi-paragraph or line-by-line drafts with voice_start_session; use voice_propose for a single passage or quick rewrite. " +
+		"Start multi-paragraph or line-by-line drafts with voice_start_session; use voice_rewrite for a rewrite with substantial purpose, audience, background, or preservation context; use voice_propose for a quick single-passage rewrite. " +
 		"Always give the user the option to pick a proposal, give feedback to revise, or supply their own phrasing (with an optional reason in one message, or marked content-only via learn_mode=\"skip\") if none of the options fit. " +
 		"Learn at the same time: whenever the user picks an option, critiques tone or wording, asks for a revision, or supplies their own phrasing/edit, " +
 		"call voice_feedback (with the active session_id, or standalone with proposed_text/edited_text/rejected_texts/feedback) so preferences persist across future sessions and show briefly what was learned. " +
 		"IMPORTANT: If voice_feedback returns needs_clarification=true with a pending_edit_id (because the user's phrasing diverged heavily with no stated reason), do NOT assume a style rule — ask the user whether it was a content/scope change only or a reusable style preference and why, then resolve it with voice_feedback(action=\"clarify\", pending_edit_id=..., learn_mode=\"skip\"|\"force\", feedback=...). " +
-		"When the user wants to promote learned rules into their voice skill or agent files, preview with voice_sync_skill(apply=false) and apply using the returned plan_id after confirmation."
+		"When the user wants to promote learned rules into their voice profile, preview with voice_sync_profile(apply=false) and apply using the returned plan_id after confirmation."
 )
 
 type rpcRequest struct {
@@ -337,14 +337,16 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		return s.toolStartSession(ctx, rawArgs)
 	case "voice_propose":
 		return s.toolPropose(ctx, rawArgs)
+	case "voice_rewrite":
+		return s.toolRewrite(ctx, rawArgs)
 	case "voice_feedback":
 		return s.toolFeedback(ctx, rawArgs)
 	case "voice_score":
 		return s.toolScore(ctx, rawArgs)
 	case "voice_rules":
 		return s.toolRules(ctx, rawArgs)
-	case "voice_sync_skill":
-		return s.toolSyncSkill(ctx, rawArgs)
+	case "voice_sync_profile":
+		return s.toolSyncProfile(ctx, rawArgs)
 	case "voice_reload":
 		return s.toolReload(ctx, rawArgs)
 	default:
@@ -593,6 +595,36 @@ func (s *Server) toolPropose(ctx context.Context, rawArgs json.RawMessage) (any,
 		PriorAccepted:   args.PriorAccepted,
 		UpcomingContext: args.UpcomingContext,
 		ExtraGuidance:   args.ExtraGuidance,
+	})
+}
+
+func (s *Server) toolRewrite(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		Source            string   `json:"source"`
+		DocType           string   `json:"doc_type"`
+		Purpose           string   `json:"purpose"`
+		Audience          string   `json:"audience"`
+		BackgroundContext string   `json:"background_context"`
+		Preserve          []string `json:"preserve"`
+		Constraints       []string `json:"constraints"`
+		Length            string   `json:"length"`
+		Format            string   `json:"format"`
+		OptionsCount      int      `json:"options_count"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	return s.Engine.Rewrite(ctx, engine.RewriteRequest{
+		Source:            args.Source,
+		DocType:           args.DocType,
+		Purpose:           args.Purpose,
+		Audience:          args.Audience,
+		BackgroundContext: args.BackgroundContext,
+		Preserve:          args.Preserve,
+		Constraints:       args.Constraints,
+		Length:            args.Length,
+		Format:            args.Format,
+		OptionsCount:      args.OptionsCount,
 	})
 }
 
@@ -1186,12 +1218,10 @@ func leanPlanPayload(planID string, plan engine.SyncPlan) map[string]any {
 	}
 }
 
-func (s *Server) toolSyncSkill(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+func (s *Server) toolSyncProfile(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var args struct {
 		Apply         bool   `json:"apply"`
 		PlanID        string `json:"plan_id"`
-		IncludeSkill  *bool  `json:"include_skill"`
-		IncludeAgent  *bool  `json:"include_agent"`
 		SampleName    string `json:"sample_name"`
 		SampleContent string `json:"sample_content"`
 	}
@@ -1209,7 +1239,9 @@ func (s *Server) toolSyncSkill(ctx context.Context, rawArgs json.RawMessage) (an
 		if err != nil {
 			return nil, err
 		}
-		_ = s.Engine.ReloadProfile()
+		if err := s.Engine.ReloadProfile(); err != nil {
+			return nil, fmt.Errorf("sync files written, but profile reload failed: %w", err)
+		}
 		return map[string]any{
 			"plan_id":       args.PlanID,
 			"applied":       true,
@@ -1218,18 +1250,7 @@ func (s *Server) toolSyncSkill(ctx context.Context, rawArgs json.RawMessage) (an
 		}, nil
 	}
 
-	incSkill := true
-	if args.IncludeSkill != nil {
-		incSkill = *args.IncludeSkill
-	}
-	incAgent := true
-	if args.IncludeAgent != nil {
-		incAgent = *args.IncludeAgent
-	}
-
 	plan, err := s.Engine.PlanSync(ctx, engine.SyncOptions{
-		IncludeSkill:  incSkill,
-		IncludeAgent:  incAgent,
 		IncludeSample: strings.TrimSpace(args.SampleContent) != "",
 		SampleName:    args.SampleName,
 		SampleContent: args.SampleContent,
@@ -1245,7 +1266,9 @@ func (s *Server) toolSyncSkill(ctx context.Context, rawArgs json.RawMessage) (an
 			if err != nil {
 				return nil, err
 			}
-			_ = s.Engine.ReloadProfile()
+			if err := s.Engine.ReloadProfile(); err != nil {
+				return nil, fmt.Errorf("sync files written, but profile reload failed: %w", err)
+			}
 		}
 		return map[string]any{
 			"plan":          leanPlanPayload("", plan),
@@ -1608,7 +1631,7 @@ func summarizeToolResult(name string, result any) string {
 			if msg, _ := m["message"].(string); msg != "" {
 				return msg
 			}
-		case "voice_sync_skill":
+		case "voice_sync_profile":
 			if applied, _ := m["applied"].(bool); applied {
 				if files, ok := m["written_files"].([]string); ok {
 					return fmt.Sprintf("Applied sync updates to %d file(s): %s", len(files), strings.Join(files, ", "))
@@ -1618,7 +1641,7 @@ func summarizeToolResult(name string, result any) string {
 				if planMap, ok := m["plan"].(map[string]any); ok {
 					if changes, ok := planMap["changes"].([]leanSyncChange); ok {
 						var b strings.Builder
-						fmt.Fprintf(&b, "Sync preview ready (plan_id: %s, %d file(s)). Call voice_sync_skill with apply=true and plan_id=%q to apply.\n", pid, len(changes), pid)
+						fmt.Fprintf(&b, "Sync preview ready (plan_id: %s, %d file(s)). Call voice_sync_profile with apply=true and plan_id=%q to apply.\n", pid, len(changes), pid)
 						for _, c := range changes {
 							fmt.Fprintf(&b, "\n[%s] %s: %s\n%s\n", c.Target, c.Path, c.Reason, c.Diff)
 						}
@@ -1658,7 +1681,7 @@ func writeMessage(w io.Writer, mu *sync.Mutex, framed bool, msg any) error {
 func toolDefinitions() []map[string]any {
 	docTypeProp := map[string]any{
 		"type":        "string",
-		"description": "Document type (optional): all, general, slack, github-issue, proposal, discussion, status-update, technical",
+		"description": "Document type (optional): all, general, slack, github-issue, proposal, adr, discussion, status-update, technical",
 	}
 	return []map[string]any{
 		{
@@ -1710,15 +1733,41 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id":     map[string]any{"type": "string", "description": "Active session ID from voice_start_session (omit for standalone)"},
-					"idea":           map[string]any{"type": "string", "description": "Idea or rough paragraph/line to write in the user's voice"},
-					"unit":           map[string]any{"type": "string", "enum": []string{"paragraph", "line"}, "default": "paragraph"},
-					"options_count":  map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
-					"doc_type":       docTypeProp,
+					"session_id":       map[string]any{"type": "string", "description": "Active session ID from voice_start_session (omit for standalone)"},
+					"idea":             map[string]any{"type": "string", "description": "Idea or rough paragraph/line to write in the user's voice"},
+					"unit":             map[string]any{"type": "string", "enum": []string{"paragraph", "line"}, "default": "paragraph"},
+					"options_count":    map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+					"doc_type":         docTypeProp,
 					"extra_guidance":   map[string]any{"type": "string"},
 					"prior_accepted":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"upcoming_context": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional read-only upcoming blocks (such as code blocks or following paragraphs) for grounding"},
 				},
+			},
+		},
+		{
+			"name":        "voice_rewrite",
+			"description": "Rewrite an entire source document or notes in the user's voice in one request, returning a complete document per option. Use when purpose, audience, background, preservation requirements, constraints, or output format need to be supplied. Background context is grounding only and must not be copied into the result; list required content in preserve.",
+			"annotations": map[string]any{
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  false,
+				"openWorldHint":   true,
+			},
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"source":             map[string]any{"type": "string", "description": "Source text, rough draft, or notes to rewrite in the user's voice"},
+					"doc_type":           docTypeProp,
+					"purpose":            map[string]any{"type": "string", "description": "What the text should accomplish"},
+					"audience":           map[string]any{"type": "string", "description": "Intended reader or audience"},
+					"background_context": map[string]any{"type": "string", "description": "Read-only grounding context; do not copy or summarize it into the output"},
+					"preserve":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Facts, terminology, code, or wording that must remain in the rewrite"},
+					"constraints":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Requirements the options must follow"},
+					"length":             map[string]any{"type": "string", "description": "Desired length, such as a sentence, short paragraph, or under 200 words"},
+					"format":             map[string]any{"type": "string", "description": "Requested output structure, such as bullets, an ADR section, or plain prose"},
+					"options_count":      map[string]any{"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+				},
+				"required": []string{"source"},
 			},
 		},
 		{
@@ -1789,8 +1838,8 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "voice_sync_skill",
-			"description": "Preview (apply=false, returns plan_id and diffs) or write (apply=true, pass plan_id to apply the previewed plan instantly without re-running the LLM) surgical updates into voice-profile.md, SKILL.md, *.agent.md, and optional writing sample.",
+			"name":        "voice_sync_profile",
+			"description": "Preview (apply=false, returns plan_id and diffs) or write (apply=true, pass plan_id to apply the previewed plan instantly without re-running the LLM) learned updates to voice-profile.md and an optional writing sample. Does not write skill or agent instructions.",
 			"annotations": map[string]any{
 				"readOnlyHint":    false,
 				"destructiveHint": true,
@@ -1802,8 +1851,6 @@ func toolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"apply":          map[string]any{"type": "boolean", "default": false, "description": "Preview diffs and return plan_id when false; write files when true"},
 					"plan_id":        map[string]any{"type": "string", "description": "Plan ID from a prior apply=false preview; skips re-running the LLM when applying"},
-					"include_skill":  map[string]any{"type": "boolean", "default": true},
-					"include_agent":  map[string]any{"type": "boolean", "default": true},
 					"sample_name":    map[string]any{"type": "string", "description": "Optional filename slug for saving a new writing sample"},
 					"sample_content": map[string]any{"type": "string", "description": "Optional accepted text to save under writing-samples/"},
 				},

@@ -7,11 +7,39 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 type staticProvider struct {
 	creds Credentials
+}
+
+func TestClientRejectsTruncatedOutput(t *testing.T) {
+	tests := []struct {
+		name, endpoint, response string
+	}{
+		{"chat length", "/chat/completions", `{"choices":[{"finish_reason":"length","message":{"content":"partial text"}}]}`},
+		{"chat filter", "/chat/completions", `{"choices":[{"finish_reason":"content_filter","message":{"content":"partial text"}}]}`},
+		{"responses incomplete", "/responses", `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output_text":"partial text"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/models" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": []ModelInfo{{ID: "writer", SupportedEndpoints: []string{tt.endpoint}}}})
+					return
+				}
+				_, _ = w.Write([]byte(tt.response))
+			}))
+			defer srv.Close()
+			client := &Client{Provider: staticProvider{creds: Credentials{Token: "test", BaseURL: srv.URL}}, HTTPClient: srv.Client()}
+			out, err := client.Complete(context.Background(), CompleteRequest{Model: "writer", Prompt: "Example notes"})
+			if out != "" || err == nil || !strings.Contains(err.Error(), "incomplete") {
+				t.Fatalf("truncated output treated as success: %q, %v", out, err)
+			}
+		})
+	}
 }
 
 func (s staticProvider) Credentials(context.Context) (Credentials, error) {

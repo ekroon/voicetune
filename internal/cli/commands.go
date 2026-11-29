@@ -27,7 +27,7 @@ func runFeedback(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stderr, "\nDistill and save a reusable writing-style preference.")
 		fs.PrintDefaults()
 	}
-	fs.StringVar(&docType, "type", "all", "document type scope (all, slack, github-issue, proposal, discussion, status-update, technical)")
+	fs.StringVar(&docType, "type", "all", "document type scope (all, slack, github-issue, proposal, adr, discussion, status-update, technical)")
 	fs.StringVar(&docType, "t", "all", "shorthand for --type")
 	fs.StringVar(&voiceDir, "voice", "", "path to voice directory")
 	fs.StringVar(&model, "model", "", "Copilot model ID override")
@@ -273,20 +273,18 @@ func runScore(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 func runSync(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	var voiceDir, model, sampleFile, sampleName string
-	var apply, dryRun, includeSkill, includeAgent, asJSON, plain bool
+	var apply, dryRun, asJSON, plain bool
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: voicetune sync [flags]")
-		fmt.Fprintln(stderr, "\nPreview or apply learned style rules back into voice-profile.md, SKILL.md, and *.agent.md.")
+		fmt.Fprintln(stderr, "\nPreview or apply learned style rules to voice-profile.md.")
 		fs.PrintDefaults()
 	}
 	fs.StringVar(&voiceDir, "voice", "", "path to voice directory")
 	fs.StringVar(&model, "model", "", "Copilot model ID override")
 	fs.BoolVar(&apply, "apply", false, "write proposed updates to disk without prompting")
 	fs.BoolVar(&dryRun, "dry-run", false, "preview diffs only without prompting or writing files")
-	fs.BoolVar(&includeSkill, "skill", true, "include SKILL.md if present")
-	fs.BoolVar(&includeAgent, "agent", true, "include *.agent.md if present")
 	fs.StringVar(&sampleFile, "sample", "", "also save a text/markdown file as a new writing sample")
 	fs.StringVar(&sampleName, "sample-name", "", "filename slug for --sample")
 	fs.BoolVar(&asJSON, "json", false, "output sync plan as JSON")
@@ -321,20 +319,12 @@ func runSync(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		if eng.Profile.ProfilePath != "" {
 			targetNames = append(targetNames, "voice-profile.md")
 		}
-		if includeSkill && eng.Profile.SkillPath != "" {
-			targetNames = append(targetNames, "SKILL.md")
-		}
-		if includeAgent && eng.Profile.AgentPath != "" {
-			targetNames = append(targetNames, "agent")
-		}
 		if len(targetNames) > 0 {
 			fmt.Fprintf(stderr, "%s\n", st.dim("Planning sync across "+strings.Join(targetNames, ", ")+"..."))
 		}
 	}
 
 	plan, err := eng.PlanSync(context.Background(), engine.SyncOptions{
-		IncludeSkill:  includeSkill,
-		IncludeAgent:  includeAgent,
 		IncludeSample: sampleContent != "",
 		SampleName:    sampleName,
 		SampleContent: sampleContent,

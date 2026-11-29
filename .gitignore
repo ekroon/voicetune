@@ -3,3 +3,5 @@ voicetune
 coverage.out
 *.test
 .DS_Store
+!.github/skills/voicetune/
+!.github/skills/voicetune/SKILL.md

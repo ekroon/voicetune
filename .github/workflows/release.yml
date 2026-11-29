@@ -34,7 +34,10 @@ jobs:
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
               go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
               -o "${stage}/voicetune" .
-            tar -C "$stage" -czf "dist/voicetune_${GOOS}_${GOARCH}.tar.gz" voicetune
+            mkdir -p "${stage}/skills/voicetune"
+            cp .github/skills/voicetune/SKILL.md "${stage}/skills/voicetune/"
+            cp README.md "${stage}/"
+            tar -C "$stage" -czf "dist/voicetune_${GOOS}_${GOARCH}.tar.gz" voicetune skills README.md
             rm -rf "$stage"
           done
           (cd dist && sha256sum voicetune_*.tar.gz > checksums.txt)

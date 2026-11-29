@@ -14,9 +14,9 @@ import (
 	"github.com/ekroon/voicetune/internal/voice"
 )
 
-// FileChange describes one proposed surgical update to a voice profile, skill, agent, or sample file.
+// FileChange describes one proposed surgical update to a voice profile or sample file.
 type FileChange struct {
-	Target     string `json:"target"` // "voice-profile", "skill", "agent", "sample"
+	Target     string `json:"target"` // "voice-profile" or "sample"
 	Path       string `json:"path"`
 	Reason     string `json:"reason"`
 	OldContent string `json:"-"`
@@ -51,15 +51,13 @@ type SyncPlan struct {
 
 // SyncOptions controls what PlanSync considers.
 type SyncOptions struct {
-	IncludeSkill  bool
-	IncludeAgent  bool
 	IncludeSample bool
 	SampleName    string
 	SampleContent string
 }
 
-// PlanSync analyzes learned rules and golden pairs to propose surgical updates
-// to voice-profile.md, SKILL.md, and *.agent.md without destroying existing content.
+// PlanSync analyzes learned rules and golden pairs to propose a surgical update
+// to voice-profile.md without modifying usage instructions.
 func (e *Engine) PlanSync(ctx context.Context, opts SyncOptions) (SyncPlan, error) {
 	snap := e.Store.Snapshot()
 	plan := SyncPlan{
@@ -114,8 +112,6 @@ func (e *Engine) PlanSync(ctx context.Context, opts SyncOptions) (SyncPlan, erro
 	}
 	targets := []targetSpec{
 		{kind: "voice-profile", path: e.Profile.ProfilePath, content: e.Profile.ProfileText, enabled: e.Profile.ProfilePath != ""},
-		{kind: "skill", path: e.Profile.SkillPath, content: e.Profile.SkillText, enabled: opts.IncludeSkill && e.Profile.SkillPath != ""},
-		{kind: "agent", path: e.Profile.AgentPath, content: e.Profile.AgentText, enabled: opts.IncludeAgent && e.Profile.AgentPath != ""},
 	}
 
 	type targetResult struct {
@@ -212,6 +208,12 @@ func (e *Engine) PlanSync(ctx context.Context, opts SyncOptions) (SyncPlan, erro
 // ApplySync writes all file changes in a SyncPlan atomically to disk.
 func ApplySync(plan SyncPlan) ([]string, error) {
 	var written []string
+	// Reject legacy cached plans before any file is written.
+	for _, ch := range plan.Changes {
+		if ch.Target != "voice-profile" && ch.Target != "sample" {
+			return nil, fmt.Errorf("sync target %q is no longer supported; preview a new profile-only sync plan", ch.Target)
+		}
+	}
 	for _, ch := range plan.Changes {
 		if ch.Path == "" {
 			continue
@@ -233,7 +235,7 @@ func ApplySync(plan SyncPlan) ([]string, error) {
 }
 
 func (e *Engine) proposeFileUpdate(ctx context.Context, model, kind, currentContent, learnings string) (string, string, error) {
-	sys := `You perform surgical, minimal updates to a writing-voice markdown file (voice-profile.md, SKILL.md, or *.agent.md) based on newly learned user preferences.
+	sys := `You perform surgical, minimal updates to a writing-voice profile markdown file (voice-profile.md) based on newly learned user preferences.
 Strict rules:
 - Preserve ALL existing sections, YAML frontmatter, tone, and structure.
 - Only integrate abstract, domain-agnostic writing-style rules that are genuinely new and not already stated.

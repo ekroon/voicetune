@@ -78,14 +78,14 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 }
 
 func printRootUsage(w io.Writer) {
-	_, _ = fmt.Fprint(w, `voicetune — draft in your writing voice, learn from feedback, and tune voice skills/agents
+	_, _ = fmt.Fprint(w, `voicetune — draft in your writing voice, learn from feedback, and tune voice profiles
 
 Usage:
   voicetune draft [flags] [text...]    Step line-by-line or paragraph-by-paragraph with live learning
   voicetune feedback [flags] <note>    Log a writing-style preference directly
   voicetune rules [list|add|rm|clear]  Inspect or manage learned style rules
   voicetune score [flags] [text...]    Score text against your voice profile + learned rules
-  voicetune sync [flags]               Preview or apply learned rules back into your voice skill/agent
+  voicetune sync [flags]               Preview or apply learned rules to your voice profile
   voicetune stats [--json]             Show convergence metrics (first-try accept rate, rounds/unit)
   voicetune doctor [--json]            Check Copilot API auth, Decisions API, version, and detected voice profile
   voicetune upgrade [--check] [--force] Download and install the latest verified GitHub Release
@@ -96,7 +96,7 @@ Quick examples:
   voicetune draft -u paragraph -n 3 -f rough-notes.md
   voicetune draft -u line -n 1 "Tell the team we flipped the flag for 5 mins"
   voicetune feedback --type slack "Keep Slack updates under 3 lines with TL;DR at the end"
-  voicetune sync --skill --agent
+  voicetune sync --dry-run
   voicetune mcp
 `)
 }

@@ -184,12 +184,15 @@ func JoinByParagraph(units []Unit, accepted []string, hasAccepted []bool, mode U
 // DetectDocType infers a reasonable document type from the input text when not explicitly set.
 func DetectDocType(text string) string {
 	lower := strings.ToLower(text)
+	if adrMarkerRe.MatchString(lower) {
+		return "adr"
+	}
 	switch {
 	case strings.Contains(lower, "slack") || strings.Contains(lower, "tl;dr") || strings.Contains(lower, "hey team") || strings.Contains(lower, "channel"):
 		return "slack"
 	case strings.Contains(lower, "issue") || strings.Contains(lower, "bug") || strings.Contains(lower, "repro") || strings.Contains(lower, "definition of done"):
 		return "github-issue"
-	case strings.Contains(lower, "proposal") || strings.Contains(lower, "rfc") || strings.Contains(lower, "adr") || strings.Contains(lower, "decision"):
+	case strings.Contains(lower, "proposal") || strings.Contains(lower, "rfc") || strings.Contains(lower, "decision"):
 		return "proposal"
 	case strings.Contains(lower, "status update") || strings.Contains(lower, "this week") || strings.Contains(lower, "blocked") || strings.Contains(lower, "working on"):
 		return "status-update"
@@ -201,6 +204,8 @@ func DetectDocType(text string) string {
 		return "general"
 	}
 }
+
+var adrMarkerRe = regexp.MustCompile(`\b(?:adr|architecture decision record)\b`)
 
 type rawBlock struct {
 	text      string

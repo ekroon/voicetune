@@ -62,6 +62,17 @@ func newTestMCPServer(t *testing.T) *Server {
 				})
 				return
 			}
+			if strings.Contains(string(raw), "ENTIRE source document") {
+				document := "# Example storage\n\n## Context\n\nThe app stores notes locally.\n\n## Decision\n\nUse SQLite.\n\n```sql\nCREATE TABLE notes (id INTEGER PRIMARY KEY);\n```\n\n## Consequences\n\nKeep migrations explicit."
+				options, _ := json.Marshal(map[string]any{"options": []engine.Candidate{
+					{Angle: "direct", Text: document},
+					{Angle: "tight", Text: strings.Replace(document, "The app stores notes locally.", "Notes stay local.", 1)},
+				}})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": string(options)}}},
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{"message": map[string]any{"content": `{"options":[{"angle":"direct","text":"Flip the flag for five minutes and watch what happens."},{"angle":"casual","text":"Maybe we just toggle the flag for 5 mins first."}]}`}}},
 			})
@@ -166,7 +177,7 @@ func TestMCPSyncPlanCacheAndProfileReload(t *testing.T) {
 	// Add a raw rule and phrase, remove phrase, then preview and apply sync via plan_id.
 	var in bytes.Buffer
 	in.WriteString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"voice_rules","arguments":{"action":"add","raw":true,"text":"Prefer short punchy openings","doc_type":"all"}}}` + "\n")
-	in.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_sync_skill","arguments":{"apply":false}}}` + "\n")
+	in.WriteString(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"voice_sync_profile","arguments":{"apply":false}}}` + "\n")
 
 	var out bytes.Buffer
 	if err := srv.Serve(context.Background(), &in, &out); err != nil {
@@ -197,7 +208,7 @@ func TestMCPSyncPlanCacheAndProfileReload(t *testing.T) {
 
 	// Apply cached plan_id and verify voicetune://profile reflects the updated content immediately.
 	var in2 bytes.Buffer
-	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_sync_skill","arguments":{"apply":true,"plan_id":%q}}}`+"\n", pid)
+	fmt.Fprintf(&in2, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_sync_profile","arguments":{"apply":true,"plan_id":%q}}}`+"\n", pid)
 	in2.WriteString(`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"voicetune://profile"}}` + "\n")
 
 	var out2 bytes.Buffer
@@ -210,6 +221,47 @@ func TestMCPSyncPlanCacheAndProfileReload(t *testing.T) {
 	}
 	if !strings.Contains(lines2[1], "Prefer short punchy openings") {
 		t.Fatalf("expected voicetune://profile to be reloaded after sync apply, got: %s", lines2[1])
+	}
+}
+
+func TestMCPRichRewriteAndToolDefinitions(t *testing.T) {
+	srv := newTestMCPServer(t)
+	raw := json.RawMessage(`{
+		"source":"# Example storage\n\n## Context\n\nThe app stores notes locally.\n\n## Decision\n\nUse SQLite.\n\n\u0060\u0060\u0060sql\nCREATE TABLE notes (id INTEGER PRIMARY KEY);\n\u0060\u0060\u0060\n\n## Consequences\n\nKeep migrations explicit.",
+		"doc_type":"adr",
+		"purpose":"record the durable decision",
+		"audience":"engineers",
+		"background_context":"The migration has two stages.",
+		"preserve":["SQLite remains the local store"],
+		"constraints":["Use plain language"],
+		"length":"one paragraph",
+		"format":"prose",
+		"options_count":2
+	}`)
+	result, err := srv.callTool(context.Background(), "voice_rewrite", raw)
+	if err != nil {
+		t.Fatalf("voice_rewrite error: %v", err)
+	}
+	rewrite, ok := result.(engine.ProposeResult)
+	if !ok {
+		t.Fatalf("expected ProposeResult, got %T", result)
+	}
+	if rewrite.DocType != "adr" || len(rewrite.Options) != 2 {
+		t.Fatalf("unexpected rewrite result: %+v", rewrite)
+	}
+	for _, option := range rewrite.Options {
+		if !strings.Contains(option.Text, "## Context") || !strings.Contains(option.Text, "CREATE TABLE notes") ||
+			!strings.HasSuffix(option.Text, "Keep migrations explicit.") {
+			t.Fatalf("MCP failed to return the complete document: %q", option.Text)
+		}
+	}
+
+	names := make(map[string]bool)
+	for _, tool := range toolDefinitions() {
+		names[tool["name"].(string)] = true
+	}
+	if !names["voice_rewrite"] || !names["voice_sync_profile"] || names["voice_sync_skill"] {
+		t.Fatalf("unexpected MCP tool names: %+v", names)
 	}
 }
 
@@ -705,4 +757,3 @@ func TestMCPSessionPersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("expected restarted server to resume session %s and complete on unit 2, got: %s", sid, out2.String())
 	}
 }
-

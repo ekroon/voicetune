@@ -83,19 +83,19 @@ else
     download_asset "checksums.txt"
   fi
 
-  if [ -f "$TMP_DIR/checksums.txt" ]; then
-    EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f {print $1}' "$TMP_DIR/checksums.txt")"
-    if [ -n "$EXPECTED" ]; then
-      if command -v shasum >/dev/null 2>&1; then
-        ACTUAL="$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')"
-      else
-        ACTUAL="$(sha256sum "$TMP_DIR/$ASSET" | awk '{print $1}')"
-      fi
-      if [ "$EXPECTED" != "$ACTUAL" ]; then
-        echo "error: checksum mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)" >&2
-        exit 1
-      fi
-    fi
+  EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f {print $1}' "$TMP_DIR/checksums.txt")"
+  if [ -z "$EXPECTED" ]; then
+    echo "error: checksum missing for $ASSET" >&2
+    exit 1
+  fi
+  if command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')"
+  else
+    ACTUAL="$(sha256sum "$TMP_DIR/$ASSET" | awk '{print $1}')"
+  fi
+  if [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "error: checksum mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)" >&2
+    exit 1
   fi
 
   tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
